@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LPS Cubase PR — Quản trị Bản quyền v2</title>
+  <link rel="stylesheet" href="/admin/static/admin.css" />
+</head>
+<body>
+  <!-- Toast container -->
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <!-- Login overlay -->
+  <section id="login-view" class="login-shell">
+    <div class="login-card">
+      <div class="brand-row">
+        <div class="brand-mark">LP</div>
+        <div>
+          <h1 class="login-title">Sever-Cubase v2</h1>
+          <p class="login-sub">Quản trị bản quyền Cubase PR &amp; Đồng bộ LPS Center</p>
+        </div>
+      </div>
+      <form id="login-form" class="form-stack">
+        <label class="field">
+          <span>Tài khoản quản trị</span>
+          <input type="text" id="login-username" autocomplete="username" value="admin" required />
+        </label>
+        <label class="field">
+          <span>Mật khẩu</span>
+          <input type="password" id="login-password" autocomplete="current-password" required />
+        </label>
+        <div id="login-error" class="alert alert-danger hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block" id="login-submit">Đăng nhập</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-head">
+        <div class="brand-mark">LP</div>
+        <div>
+          <div class="brand-name">Sever-Cubase v2</div>
+          <div class="brand-meta">Cubase PR · SQLite WAL</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="Điều hướng chính">
+        <button class="nav-item active" data-tab="overview">
+          <span class="nav-dot"></span>Tổng quan
+        </button>
+        <button class="nav-item" data-tab="import">
+          <span class="nav-dot"></span>Import JSON Backup
+        </button>
+        <button class="nav-item" data-tab="licenses">
+          <span class="nav-dot"></span>Khách hàng &amp; Key
+        </button>
+        <button class="nav-item" data-tab="lps">
+          <span class="nav-dot"></span>Đồng bộ LPS &amp; Cấu hình
+        </button>
+        <button class="nav-item" data-tab="backups">
+          <span class="nav-dot"></span>Sao lưu &amp; Nhật ký
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="session-pill" id="sidebar-lps-pill">
+          <span class="status-dot dot-slate" id="lps-dot"></span>
+          <span id="lps-pill-text">LPS: Chưa kết nối</span>
+        </div>
+        <div class="admin-foot-row">
+          <span id="admin-user-label" class="mono muted">admin</span>
+          <div class="btn-group-inline">
+            <button class="btn-link" id="btn-open-chg-pwd" title="Đổi mật khẩu quản trị">Đổi MK</button>
+            <button class="btn-link text-danger" id="btn-logout">Thoát</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="btn btn-ghost btn-sm mobile-only" id="btn-toggle-sidebar">Menu</button>
+          <h1 id="page-title" class="page-title">Tổng quan</h1>
+        </div>
+        <div class="topbar-right">
+          <span class="time-chip mono" id="server-time-chip">--:--:-- UTC+7</span>
+          <button class="btn btn-secondary btn-sm" id="btn-refresh-tab">Làm mới</button>
+        </div>
+      </header>
+
+      <div class="content-wrap">
+        <!-- TAB 1: OVERVIEW -->
+        <section id="tab-overview" class="tab-panel active">
+          <div class="control-banner" id="lps-reg-banner">
+            <div class="control-banner-left">
+              <div class="btn-row">
+                <strong>Form đăng ký tài khoản LPS Center trên LiveVocal</strong>
+                <span class="badge" id="banner-reg-badge">--</span>
+                <span class="badge" id="banner-reg-mode">--</span>
+              </div>
+              <div class="small muted mt-1" id="banner-reg-desc">Đang tải cấu hình...</div>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-sm" id="btn-quick-toggle-reg">...</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid" id="overview-kpis"></div>
+
+          <div class="two-col">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Tiến độ chuẩn hóa &amp; đồng bộ LPS</h2>
+              </div>
+              <div class="panel-body" id="overview-progress"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Tình trạng gói Pro &amp; Hệ thống</h2>
+              </div>
+              <div class="panel-body" id="overview-pro-health"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: IMPORT JSON -->
+        <section id="tab-import" class="tab-panel hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Nhập cơ sở dữ liệu từ bản sao lưu JSON</h2>
+              <span class="badge badge-teal">Chỉ nhận Cubase PR · Chống trùng · Không ghi đè</span>
+            </div>
+            <div class="panel-body">
+              <div id="dropzone" class="dropzone" tabindex="0">
+                <input type="file" id="import-file-input" accept=".json,application/json" hidden />
+                <div class="dropzone-title">Kéo thả file <code>pls-key-default-rtdb-export.json</code> vào đây hoặc bấm để chọn</div>
+                <div class="dropzone-sub" id="import-file-label">Chưa chọn tệp nào · Tối đa 32 MB</div>
+              </div>
+
+              <div class="import-controls">
+                <div class="radio-group">
+                  <label class="radio-card">
+                    <input type="radio" name="import-mode" value="insert_only" checked />
+                    <div>
+                      <strong>Chỉ thêm key mới (Khuyến nghị)</strong>
+                      <div class="muted small">Bỏ qua toàn bộ key đã có trong DB. Không chạm vào bất kỳ trường nào đã lưu.</div>
+                    </div>
+                  </label>
+                  <label class="radio-card">
+                    <input type="radio" name="import-mode" value="fill_missing" />
+                    <div>
+                      <strong>Thêm mới + lấp trường gốc còn trống</strong>
+                      <div class="muted small">Chỉ điền các trường gốc bị NULL; tuyệt đối không ghi đè email, mật khẩu hay dữ liệu LPS.</div>
+                    </div>
+                  </label>
+                </div>
+                <div class="btn-row">
+                  <button class="btn btn-secondary" id="btn-import-preview" disabled>1. Kiểm tra trước (Dry-Run)</button>
+                  <button class="btn btn-primary" id="btn-import-execute" disabled>2. Xác nhận Import vào DB</button>
+                </div>
+              </div>
+
+              <div id="import-preview-box" class="preview-box hidden"></div>
+            </div>
+          </div>
+
+          <div class="panel mt-4">
+            <div class="panel-head">
+              <h2>Lịch sử Import</h2>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Thời gian</th>
+                    <th>Tệp</th>
+                    <th>Chế độ</th>
+                    <th class="num">Quét</th>
+                    <th class="num">Thêm mới</th>
+                    <th class="num">Trùng bỏ qua</th>
+                    <th class="num">Bỏ SP khác</th>
+                    <th class="num">Cảnh báo</th>
+                  </tr>
+                </thead>
+                <tbody id="import-history-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: LICENSES & CUSTOMERS -->
+        <section id="tab-licenses" class="tab-panel hidden">
+          <div class="toolbar">
+            <div class="search-box">
+              <input type="search" id="lic-search" placeholder="Tìm theo key CBPR-, tên khách, email, mã máy..." />
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-secondary hidden" id="btn-sync-selected">Đồng bộ mục đã chọn (<span id="selected-count">0</span>)</button>
+              <button class="btn btn-primary" id="btn-open-create-key">+ Cấp Key mới</button>
+            </div>
+          </div>
+
+          <div class="filter-bar" id="lic-filter-bar">
+            <button class="chip active" data-filter="all">Tất cả</button>
+            <button class="chip" data-filter="no_email">Chưa có Email</button>
+            <button class="chip" data-filter="ready_sync">Sẵn sàng đồng bộ LPS</button>
+            <button class="chip" data-filter="synced">Đã đồng bộ LPS</button>
+            <button class="chip" data-filter="direct">Đăng ký trực tiếp</button>
+            <button class="chip" data-filter="pro_active">Pro đang chạy</button>
+            <button class="chip" data-filter="pro_expiring_30d">Pro sắp hết ≤30 ngày</button>
+            <button class="chip" data-filter="pro_expired">Pro hết hạn</button>
+            <button class="chip" data-filter="no_lps_device">Chưa có HWID LPS</button>
+            <button class="chip" data-filter="error">Lỗi / Đang kẹt</button>
+          </div>
+
+          <div class="panel">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:36px"><input type="checkbox" id="lic-check-all" aria-label="Chọn tất cả" /></th>
+                    <th>Key &amp; Nguồn</th>
+                    <th>Khách hàng &amp; Email</th>
+                    <th>Bản nền</th>
+                    <th>Gói Pro (còn lại)</th>
+                    <th>Thiết bị</th>
+                    <th>Đồng bộ LPS</th>
+                    <th>Hoạt động cuối</th>
+                  </tr>
+                </thead>
+                <tbody id="lic-table-body"></tbody>
+              </table>
+            </div>
+            <div class="table-foot">
+              <div id="lic-pagination-info" class="muted small"></div>
+              <div class="btn-row">
+                <button class="btn btn-secondary btn-sm" id="btn-prev-page">Trước</button>
+                <button class="btn btn-secondary btn-sm" id="btn-next-page">Sau</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: LPS SYNC & SETTINGS -->
+        <section id="tab-lps" class="tab-panel hidden">
+          <div class="two-col">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Phiên quản trị LPS Center</h2>
+                <span class="badge" id="lps-panel-badge">Chưa đăng nhập</span>
+              </div>
+              <div class="panel-body">
+                <p class="muted small mb-3">
+                  Phiên cookie LPS chỉ lưu trong bộ nhớ RAM của server, không ghi vào đĩa.
+                </p>
+                <form id="lps-login-form" class="form-stack">
+                  <label class="field">
+                    <span>Email Admin / Staff LPS</span>
+                    <input type="email" id="lps-email" placeholder="admin@teamlps.io.vn" required />
+                  </label>
+                  <label class="field">
+                    <span>Mật khẩu Admin LPS</span>
+                    <input type="password" id="lps-password" required />
+                  </label>
+                  <div class="btn-row">
+                    <button type="submit" class="btn btn-primary">Đăng nhập LPS</button>
+                    <button type="button" class="btn btn-secondary hidden" id="btn-lps-logout">Ngắt kết nối</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Thực thi Đồng bộ &amp; Hạ cấp Pro</h2>
+              </div>
+              <div class="panel-body">
+                <div class="action-block">
+                  <div>
+                    <strong>Đồng bộ khách sẵn sàng lên LPS Center</strong>
+                    <div class="muted small">Cấp đơn 0đ gắn gói BASIC/PRO và đặt đúng <code>expiresAt</code> cho mọi key <code>READY_TO_SYNC</code>.</div>
+                  </div>
+                  <div class="btn-row mt-2">
+                    <button class="btn btn-secondary" id="btn-lps-sync-dry">Chạy thử (Dry-Run)</button>
+                    <button class="btn btn-primary" id="btn-lps-sync-real">Đồng bộ thật lên LPS</button>
+                  </div>
+                </div>
+                <hr class="divider" />
+                <div class="action-block">
+                  <div>
+                    <strong>Hạ cấp Pro hết hạn về Gói Cơ bản</strong>
+                    <div class="muted small">Cấp license Cơ bản mới trước rồi thu hồi license Pro cũ đối với key đã qua <code>pro_downgrade_at</code>.</div>
+                  </div>
+                  <div class="btn-row mt-2">
+                    <button class="btn btn-secondary" id="btn-lps-down-dry">Kiểm tra đến hạn (Dry-Run)</button>
+                    <button class="btn btn-danger" id="btn-lps-down-real">Thực thi Hạ cấp Pro</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="lps-result-panel" class="panel mt-4 hidden">
+            <div class="panel-head">
+              <h2 id="lps-result-title">Kết quả</h2>
+              <span id="lps-result-counts" class="mono small"></span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Key</th>
+                    <th>Email</th>
+                    <th>Gói</th>
+                    <th>Kết quả</th>
+                    <th>License LPS</th>
+                    <th>Chi tiết</th>
+                  </tr>
+                </thead>
+                <tbody id="lps-result-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel mt-4">
+            <div class="panel-head">
+              <h2>Cấu hình ánh xạ Cubase PR &amp; Chính sách hệ thống</h2>
+            </div>
+            <div class="panel-body">
+              <form id="settings-form" class="settings-grid">
+                <div>
+                  <h3 class="subhead">Điều khiển Form đăng ký LPS trên LiveVocal</h3>
+                  <label class="checkbox-row mb-2">
+                    <input type="checkbox" id="set-reg-form-enabled" checked />
+                    <span><strong>Bật yêu cầu App hiện Form đăng ký tài khoản LPS Center</strong></span>
+                  </label>
+                  <div class="two-col-tight">
+                    <label class="field">
+                      <span>Chế độ hiển thị Form</span>
+                      <select id="set-reg-prompt-mode">
+                        <option value="mandatory">Bắt buộc (mandatory)</option>
+                        <option value="optional">Tùy chọn (optional)</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>Cache kiểm tra LPS (phút)</span>
+                      <input type="number" id="set-reg-cache-min" min="0" max="1440" value="10" />
+                    </label>
+                  </div>
+                  <label class="checkbox-row mt-2">
+                    <input type="checkbox" id="set-reg-require-lps-verified" checked />
+                    <span>Chỉ coi là đã có tài khoản LPS khi email đã xác minh OTP</span>
+                  </label>
+                  <label class="checkbox-row mt-2">
+                    <input type="checkbox" id="set-reg-check-live" checked />
+                    <span>Tự động truy vấn trực tiếp LPS Center (timeout 2,5s) khi chưa xác nhận</span>
+                  </label>
+                  <label class="field mt-2">
+                    <span>Nội dung thông báo gửi kèm cho App</span>
+                    <input type="text" id="set-reg-custom-msg" />
+                  </label>
+
+                  <hr class="divider" />
+                  <h3 class="subhead">Ánh xạ sản phẩm LPS (Cubase PR)</h3>
+                  <label class="field">
+                    <span>Listing ID</span>
+                    <input type="text" id="set-listing-id" class="mono" />
+                  </label>
+                  <label class="field">
+                    <span>Software Child ID (tùy chọn)</span>
+                    <input type="text" id="set-child-id" class="mono" />
+                  </label>
+                  <label class="field">
+                    <span>Basic Tier ID</span>
+                    <input type="text" id="set-basic-tier" class="mono" />
+                  </label>
+                  <label class="field">
+                    <span>Pro Tier ID</span>
+                    <input type="text" id="set-pro-tier" class="mono" />
+                  </label>
+                </div>
+
+                <div>
+                  <h3 class="subhead">Đăng ký trực tiếp Email/Password &amp; Backup hằng ngày</h3>
+                  <label class="field">
+                    <span>Hạn bản nền mặc định (Đăng ký mới)</span>
+                    <select id="set-reg-duration">
+                      <option value="Vĩnh viễn">Vĩnh viễn</option>
+                      <option value="1 năm">1 năm</option>
+                      <option value="6 tháng">6 tháng</option>
+                      <option value="3 tháng">3 tháng</option>
+                      <option value="1 tháng">1 tháng</option>
+                      <option value="7 ngày">7 ngày</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>Số ngày dùng thử Pro mặc định (0 = Cơ bản)</span>
+                    <input type="number" id="set-reg-pro-days" min="0" max="3650" value="0" />
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="set-reg-require-verified" />
+                    <span>Bắt buộc email đã xác minh OTP LPS mới cho đăng ký</span>
+                  </label>
+                  <hr class="divider" />
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="set-bkp-enabled" checked />
+                    <span>Bật tự động Backup JSON hằng ngày</span>
+                  </label>
+                  <div class="two-col-tight">
+                    <label class="field">
+                      <span>Giờ chạy (UTC+7)</span>
+                      <input type="number" id="set-bkp-hour" min="0" max="23" value="3" />
+                    </label>
+                    <label class="field">
+                      <span>Giữ tối đa (ngày)</span>
+                      <input type="number" id="set-bkp-retention" min="1" max="365" value="30" />
+                    </label>
+                  </div>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="set-bkp-include-pwd" />
+                    <span>Kèm mật khẩu plaintext trong backup hằng ngày (không khuyến nghị)</span>
+                  </label>
+                </div>
+
+                <div class="full-span">
+                  <button type="submit" class="btn btn-primary">Lưu cấu hình</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: BACKUPS & AUDIT -->
+        <section id="tab-backups" class="tab-panel hidden">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Sao lưu JSON (Hằng ngày &amp; Thủ công)</h2>
+              <div class="btn-row">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="bkp-manual-include-pwd" />
+                  <span>Kèm mật khẩu plaintext</span>
+                </label>
+                <button class="btn btn-primary btn-sm" id="btn-create-backup">Tạo Backup JSON ngay</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Tên tệp</th>
+                    <th>Loại</th>
+                    <th class="num">Kích thước</th>
+                    <th>Thời gian tạo</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="backups-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel mt-4">
+            <div class="panel-head">
+              <h2>Nhật ký thao tác (Audit Log)</h2>
+              <div class="btn-row">
+                <select id="audit-action-filter" class="select-sm">
+                  <option value="">Tất cả hành động</option>
+                  <option value="TOGGLE_LPS_REGISTRATION_FORM">TOGGLE_LPS_REGISTRATION_FORM</option>
+                  <option value="LPS_ACCOUNT_VERIFIED_LIVE">LPS_ACCOUNT_VERIFIED_LIVE</option>
+                  <option value="ADMIN_CHECK_LPS_ACCOUNT">ADMIN_CHECK_LPS_ACCOUNT</option>
+                  <option value="IMPORT_JSON">IMPORT_JSON</option>
+                  <option value="ACTIVATE_LICENSE">ACTIVATE_LICENSE</option>
+                  <option value="BIND_EMAIL">BIND_EMAIL</option>
+                  <option value="DIRECT_REGISTER">DIRECT_REGISTER</option>
+                  <option value="LPS_SYNC_SUCCESS">LPS_SYNC_SUCCESS</option>
+                  <option value="LPS_SYNC_ERROR">LPS_SYNC_ERROR</option>
+                  <option value="LPS_PRO_DOWNGRADE">LPS_PRO_DOWNGRADE</option>
+                  <option value="REVEAL_PASSWORD">REVEAL_PASSWORD</option>
+                  <option value="ADMIN_UPDATE_LICENSE">ADMIN_UPDATE_LICENSE</option>
+                  <option value="ADMIN_RESET_DEVICE">ADMIN_RESET_DEVICE</option>
+                  <option value="LPS_DEVICE_MISMATCH">LPS_DEVICE_MISMATCH</option>
+                </select>
+                <input type="search" id="audit-search" class="input-sm" placeholder="Lọc key / actor..." />
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Thời gian</th>
+                    <th>Người thực hiện</th>
+                    <th>Hành động</th>
+                    <th>Key</th>
+                    <th>IP</th>
+                    <th>Chi tiết</th>
+                  </tr>
+                </thead>
+                <tbody id="audit-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Slide-over Detail Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="detail-drawer" class="drawer hidden" aria-label="Chi tiết bản quyền">
+    <div class="drawer-head">
+      <div>
+        <div class="mono drawer-key" id="drawer-key">CBPR-...</div>
+        <div class="muted small" id="drawer-subtitle"></div>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="btn-close-drawer">Đóng ✕</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <!-- Create Key Modal -->
+  <div id="modal-create-key" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>Cấp Key Cubase PR mới</h2>
+        <button class="btn btn-ghost btn-sm" data-close-modal="modal-create-key">✕</button>
+      </div>
+      <form id="create-key-form" class="form-stack modal-body">
+        <label class="field">
+          <span>Tên khách hàng</span>
+          <input type="text" id="ck-name" placeholder="Nguyễn Văn A" />
+        </label>
+        <label class="field">
+          <span>Email (tùy chọn)</span>
+          <input type="email" id="ck-email" placeholder="khach@gmail.com" />
+        </label>
+        <label class="field">
+          <span>Mật khẩu chuẩn LPS (tùy chọn, ≥ 8 ký tự)</span>
+          <input type="text" id="ck-password" placeholder="Để trống nếu chưa có" />
+        </label>
+        <div class="two-col-tight">
+          <label class="field">
+            <span>Thời hạn bản nền</span>
+            <select id="ck-duration">
+              <option value="Vĩnh viễn">Vĩnh viễn</option>
+              <option value="1 năm">1 năm</option>
+              <option value="6 tháng">6 tháng</option>
+              <option value="3 tháng">3 tháng</option>
+              <option value="1 tháng">1 tháng</option>
+              <option value="7 ngày">7 ngày</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Số ngày Pro (0 = không Pro)</span>
+            <input type="number" id="ck-pro-days" min="0" value="0" />
+          </label>
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="ck-pro-perp" />
+          <span>Gói Pro vĩnh viễn</span>
+        </label>
+        <label class="field">
+          <span>Ghi chú</span>
+          <input type="text" id="ck-notes" />
+        </label>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-create-key">Hủy</button>
+          <button type="submit" class="btn btn-primary">Tạo Key</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Change Admin Password Modal -->
+  <div id="modal-chg-pwd" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>Đổi mật khẩu quản trị</h2>
+        <button class="btn btn-ghost btn-sm" data-close-modal="modal-chg-pwd">✕</button>
+      </div>
+      <form id="chg-pwd-form" class="form-stack modal-body">
+        <label class="field">
+          <span>Mật khẩu hiện tại</span>
+          <input type="password" id="cp-current" required />
+        </label>
+        <label class="field">
+          <span>Mật khẩu mới (≥ 8 ký tự)</span>
+          <input type="password" id="cp-new" minlength="8" required />
+        </label>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-chg-pwd">Hủy</button>
+          <button type="submit" class="btn btn-primary">Cập nhật</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/admin/static/admin.js"></script>
+</body>
+</html>

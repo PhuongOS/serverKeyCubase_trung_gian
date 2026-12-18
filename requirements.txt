@@ -1,0 +1,9 @@
+Flask
+firebase-admin
+gunicorn
+python-dotenv
+PyJWT
+semver
+storage
+unidecode
+google-api-python-client

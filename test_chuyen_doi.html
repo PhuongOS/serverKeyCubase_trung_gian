@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thử chuyển đổi LPS (LOCAL)</title>
+<style>
+  :root{
+    --bg:#0f1220; --card:#181c2e; --card2:#1f2438; --line:#2c3350;
+    --ink:#e7ebff; --dim:#b0b8db; --acc:#3a68dc; --ok:#37d67a; --warn:#ffb020; --err:#ff5d6c;
+    --mono:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font:14px/1.5 system-ui,"Segoe UI",Roboto,sans-serif;padding:20px}
+  h1{font-size:19px;margin:0 0 2px}
+  .sub{color:var(--dim);font-size:12.5px;margin-bottom:18px;max-width:1100px}
+  .badge{display:inline-block;background:var(--card2);border:1px solid var(--line);
+         color:var(--dim);border-radius:99px;padding:2px 10px;font-size:12px;margin-left:6px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+  @media(max-width:1000px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+  .card h2{font-size:14px;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+  .card h2 .so{background:var(--acc);color:#fff;border-radius:6px;padding:0 7px;font-size:12px}
+  label{display:block;color:var(--dim);font-size:12px;margin:8px 0 3px}
+  input,select{width:100%;background:var(--card2);border:1px solid var(--line);
+       color:var(--ink);border-radius:8px;padding:8px 10px;font:13px var(--mono)}
+  .row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1}
+  button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:9px 14px;
+         font-weight:600;cursor:pointer;margin-top:12px}
+  button.ghost{background:var(--card2);border:1px solid var(--line);color:var(--ink)}
+  button.ok{background:var(--ok);color:#06210f}
+  pre{background:#0b0e1a;border:1px solid var(--line);border-radius:8px;padding:11px;
+      overflow:auto;max-height:300px;font:12px var(--mono);white-space:pre-wrap;word-break:break-word;margin:8px 0 0}
+  .pill{font:12px var(--mono);padding:2px 8px;border-radius:6px;display:inline-block;margin-top:8px}
+  .pill.ok{background:rgba(55,214,122,.15);color:var(--ok)}
+  .pill.err{background:rgba(255,93,108,.15);color:var(--err)}
+  .hint{color:var(--dim);font-size:12.5px;margin-top:6px}
+  .big{font-size:24px;font-weight:700}
+  .diff div,.log div{font:12px var(--mono);padding:4px 0;border-bottom:1px dashed var(--line);word-break:break-word}
+  .diff .add{color:var(--ok)} .diff .chg{color:var(--warn)} .diff .del{color:var(--err)}
+  .log b{color:var(--warn);font-weight:600} .log .lps{color:#8fb0ff} .log .tg{color:var(--ok)}
+  table{width:100%;border-collapse:collapse;font:12px var(--mono);margin-top:8px}
+  th,td{border-bottom:1px solid var(--line);padding:6px;text-align:left;vertical-align:top}
+  th{color:var(--dim);font-weight:500}
+  td.ok{color:var(--ok);font-weight:700} td.err{color:var(--err);font-weight:700}
+  mark{background:rgba(55,214,122,.25);color:var(--ink);border-radius:3px}
+  .wide{grid-column:1/-1}
+</style>
+</head>
+<body>
+  <h1>Thử chuyển đổi khách sang LPS — đầu cuối
+    <span class="badge">LOCAL · không chạm Firebase / LPS thật</span>
+    <span class="badge" id="nguon"></span>
+  </h1>
+  <div class="sub">Trang đóng vai <b>app 2.0.28</b>. <b>LPS</b> ở đây là LPS GIẢ trong bộ nhớ, nhận đúng các request theo
+    Swagger LPS và <b>ghi lại nguyên văn</b> (khung "Nhật ký request"). Bước 4 chạy <b>đúng code thật</b>
+    <code>chuyen_doi.dong_bo</code> + class <code>Lps</code>; chỉ đường mạng được thay bằng LPS giả.
+    Cột "Mong đợi" tính <b>độc lập</b> từ trường gốc Firebase (<code>doi_soat.py</code>).</div>
+
+  <div class="grid">
+    <div>
+      <div class="card">
+        <h2><span class="so">1</span> App tạo tài khoản LPS (gửi LPS, KHÔNG qua server mình)</h2>
+        <div class="row">
+          <div><label>Họ tên</label><input id="ten" value="Khach Thu"></div>
+          <div><label>Email</label><input id="email" value="khach.thu@gmail.com"></div>
+        </div>
+        <label>Mật khẩu LPS (≥ 8 ký tự)</label><input id="mk" type="password" value="matkhau123">
+        <button onclick="signUp()">Tạo tài khoản LPS</button>
+        <div class="row" style="align-items:flex-end">
+          <div><label>Mã 6 số trong email (LPS giả luôn là 123456)</label><input id="otp" value="123456"></div>
+          <div style="flex:0 0 auto"><button class="ghost" onclick="verify()">Xác nhận mã</button></div>
+        </div>
+        <div id="out1"></div>
+      </div>
+
+      <div class="card">
+        <h2><span class="so">2</span> App gửi server trung gian: key + mã máy + email</h2>
+        <label>Key thật trong bản sao lưu (app tự có, khách không gõ)</label>
+        <select id="mau" onchange="chonMau()"></select>
+        <div class="row">
+          <div><label>key</label><input id="key"></div>
+          <div><label>machine_id (app tự tính)</label><input id="mid"></div>
+        </div>
+        <div class="row">
+          <button onclick="dangKy()">Gửi đăng ký</button>
+          <button class="ghost" onclick="trangThai()">Hỏi trạng thái</button>
+          <button class="ghost" onclick="saiMay()">Thử: máy khác</button>
+        </div>
+        <div id="out2"></div>
+      </div>
+
+      <div class="card">
+        <h2><span class="so">3</span> Đồng bộ sang LPS (chuyen_doi.dong_bo — code thật)</h2>
+        <div class="hint">Cấp license cho mọi key đã có email trong <code>lps_migration</code> mà chưa cấp, và email đó
+          đã xác minh trên LPS. Bảng dưới so: gốc Firebase → mong đợi (tính độc lập) → license LPS đang giữ.</div>
+        <button class="ok" onclick="dongBo()">Chạy đồng bộ</button>
+        <div id="out3"></div>
+      </div>
+
+      <div class="card">
+        <h2><span class="so">4</span> Đối chiếu toàn bộ key Cubase PR (chạy khô)</h2>
+        <div class="hint">Mọi key trong bản sao lưu: ngày gốc vs ngày script sẽ gửi LPS.</div>
+        <button class="ghost" onclick="doiSoat()">Đối chiếu tất cả</button>
+        <div id="out4"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2>Nhật ký request — ai gửi gì, tới đâu</h2>
+        <div id="log" class="log"><div class="hint">Chưa có.</div></div>
+      </div>
+      <div class="card">
+        <h2>Thay đổi trong DB (Firebase giả) sau lần bấm vừa rồi</h2>
+        <div id="diff" class="diff"><div class="hint">Chưa bấm gì.</div></div>
+      </div>
+      <div class="card">
+        <h2>Bản ghi key cũ + hồ sơ lps_migration</h2>
+        <div id="banghi" class="hint">Chọn một key.</div>
+      </div>
+      <div class="card">
+        <h2>Tiến độ thu email</h2>
+        <div><span class="big" id="tien_do">–</span> <span class="hint">key Cubase PR đã gửi email</span></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+const BASE = location.origin, XKEY = "plskey@lamphatstudio";
+let db = {}, challengeId = null;
+
+function xorDecode(b64){
+  let bin; try{ bin = atob((b64||"").trim()); }catch(e){ return {"_raw":b64}; }
+  let out = "";
+  for(let i=0;i<bin.length;i++) out += String.fromCharCode(bin.charCodeAt(i) ^ XKEY.charCodeAt(i%XKEY.length));
+  try{ return JSON.parse(decodeURIComponent(escape(out))); }catch(e){ return {"_raw":out}; }
+}
+const esc = s => String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const val = id => document.getElementById(id).value;
+const vv = v => v === null || v === undefined ? "vĩnh viễn / không" : v;
+
+async function layDb(){ db = await (await fetch(BASE+"/debug/_dump")).json(); }
+function trai(o, p, kq){
+  if(o && typeof o === "object" && Object.keys(o).length){ for(const k in o) trai(o[k], p+"/"+k, kq); }
+  else kq[p] = JSON.stringify(o);
+  return kq;
+}
+function cacKey(){
+  const ds = [];
+  for(const [nguoi, keys] of Object.entries(db.active||{}))
+    for(const [id, k] of Object.entries(keys||{}))
+      if(k && typeof k === "object" && k.key && k.software_type === "Cubase PR") ds.push({path:"active/"+nguoi+"/"+id, ...k});
+  return ds;
+}
+function veMau(){
+  const sel = document.getElementById("mau"), cu = sel.value, mig = db.lps_migration || {};
+  sel.innerHTML = '<option value="">— chọn —</option>' + cacKey().filter(k => k.machine_id).map(k =>
+    `<option value="${esc(k.key)}">${esc(k.key)}${k.is_pro?" · Pro":""}${(mig[k.key]||{}).email?" · đã gửi email":""}</option>`).join("");
+  sel.value = cu;
+}
+function chonMau(){
+  const k = cacKey().find(x => x.key === val("mau")); if(!k) return;
+  document.getElementById("key").value = k.key; document.getElementById("mid").value = k.machine_id; veBanGhi();
+}
+function veBanGhi(){
+  const key = val("key").trim().toUpperCase(), k = cacKey().find(x => x.key.toUpperCase() === key);
+  const el = document.getElementById("banghi");
+  if(!k){ el.innerHTML = '<span class="hint">Không có key này.</span>'; return; }
+  const {path, ...ban} = k, hs = (db.lps_migration||{})[key];
+  el.innerHTML = `<div class="hint">${esc(path)} (chỉ đọc)</div><pre>${esc(JSON.stringify(ban,null,2))}</pre>` +
+    `<div class="hint">lps_migration/${esc(key)}</div><pre>${hs ? "<mark>"+esc(JSON.stringify(hs,null,2))+"</mark>" : "chưa có"}</pre>`;
+}
+function veTienDo(){
+  const mig = db.lps_migration || {}, ds = cacKey();
+  document.getElementById("tien_do").textContent = ds.filter(k => (mig[k.key]||{}).email).length + " / " + ds.length;
+}
+async function veLog(){
+  const {nhat_ky} = await (await fetch(BASE+"/debug/_lps_gia")).json();
+  document.getElementById("log").innerHTML = nhat_ky.length ? nhat_ky.slice().reverse().map(n =>
+    `<div><span class="${n.ai_gui.includes("trung gian")?"tg":"lps"}">${esc(n.luc)} ${esc(n.ai_gui)}</span> ` +
+    `<b>${esc(n.method)}</b> ${esc(n.url.replace(/^https?:\/\/[^/]+/,""))}<br>${esc(JSON.stringify(n.body))}</div>`).join("")
+    : '<div class="hint">Chưa có.</div>';
+}
+// Chụp DB trước/sau mỗi thao tác -> liệt kê MỌI chỗ đổi
+async function lamVaSo(fn){
+  const truoc = trai(db, "", {}); const kq = await fn(); await layDb(); const sau = trai(db, "", {});
+  const dong = [];
+  for(const p of new Set([...Object.keys(truoc), ...Object.keys(sau)])){
+    if(truoc[p] === sau[p]) continue;
+    const loai = !(p in truoc) ? "add" : !(p in sau) ? "del" : "chg";
+    dong.push(`<div class="${loai}">${loai==="add"?"+ thêm":loai==="del"?"− xoá":"~ đổi"} ${esc(p)}: ` +
+      `${p in truoc ? esc(truoc[p])+" → " : ""}${p in sau ? esc(sau[p]) : ""}</div>`);
+  }
+  document.getElementById("diff").innerHTML = dong.length ? `<div class="hint">${dong.length} chỗ thay đổi:</div>`+dong.join("")
+    : '<div class="hint">Không có gì thay đổi trong DB.</div>';
+  veMau(); veBanGhi(); veTienDo(); await veLog();
+  return kq;
+}
+function hienKq(el, ma, obj){
+  document.getElementById(el).innerHTML = `<span class="pill ${ma<400?"ok":"err"}">HTTP ${ma}</span><pre>${esc(JSON.stringify(obj,null,2))}</pre>`;
+}
+async function postJson(path, body){
+  const r = await fetch(BASE+path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+  const t = await r.text(); let obj; try{ obj = JSON.parse(t); }catch(e){ obj = xorDecode(t); }
+  return [r.status, obj];
+}
+
+const signUp = () => lamVaSo(async () => {
+  const [ma, obj] = await postJson("/lps-gia/api/auth/sign-up", {name:val("ten"), email:val("email"), password:val("mk")});
+  challengeId = (obj.data||{}).challengeId || null; hienKq("out1", ma, obj);
+});
+const verify = () => lamVaSo(async () => {
+  const [ma, obj] = await postJson("/lps-gia/api/auth/sign-up/verify", {challengeId, otp:val("otp")}); hienKq("out1", ma, obj);
+});
+const guiTg = (body) => lamVaSo(async () => { const [ma, obj] = await postJson("/chuyen_doi/dang_ky", body); hienKq("out2", ma, obj); });
+const dangKy = () => guiTg({key:val("key"), machine_id:val("mid"), email:val("email")});
+const saiMay = () => guiTg({key:val("key"), machine_id:"MAY-NGUOI-KHAC", email:val("email")});
+const trangThai = () => lamVaSo(async () => {
+  const [ma, obj] = await postJson("/chuyen_doi/trang_thai", {key:val("key"), machine_id:val("mid")}); hienKq("out2", ma, obj);
+});
+const dongBo = () => lamVaSo(async () => {
+  const [ma, obj] = await postJson("/debug/_dong_bo", {});
+  if(ma >= 400){ hienKq("out3", ma, obj); return; }
+  document.getElementById("out3").innerHTML = obj.bang.length ? `<table><tr><th>Key / kết quả</th><th>Gốc Firebase</th>
+    <th>Mong đợi (độc lập)</th><th>LPS đang giữ</th><th>Khớp</th></tr>` + obj.bang.map(r => `<tr>
+    <td>${esc(r.key)}<br>${esc(r.email)}<br><b>${esc(r.ket_qua)}</b> ${esc(r.license_id||"")}<br><span class="hint">${esc(r.ghi_chu||"")}</span></td>
+    <td>hết hạn: ${esc(r.goc.expires_at)}<br>is_pro: ${esc(r.goc.is_pro)}<br>pro_expires_at: ${esc(vv(r.goc.pro_expires_at))}</td>
+    <td>gói ${esc(r.mong_doi.goi)}<br>hết hạn: ${esc(vv(r.mong_doi.het_han))}<br>hạ về Thường: ${esc(vv(r.mong_doi.pro_den))}</td>
+    <td>${r.tren_lps.cap ? `gói ${esc(r.tren_lps.goi)}<br>expiresAt: ${esc(vv(r.tren_lps.het_han))}<br>pro_den: ${esc(vv(r.tren_lps.pro_den))}` : "chưa có license"}</td>
+    <td class="${r.khop?"ok":r.ket_qua==="LOI"?"":"err"}">${r.khop?"✓ khớp":r.ket_qua==="LOI"?"⏸ chờ, chưa cấp":"✗ LỆCH"}</td></tr>`).join("") + "</table>"
+    : '<div class="hint">Không có key nào chờ cấp (chưa gửi email, hoặc đã cấp).</div>';
+});
+async function doiSoat(){
+  const obj = await (await fetch(BASE+"/debug/_doi_soat")).json();
+  document.getElementById("out4").innerHTML = `<div class="big">${obj.khop.True||0} / ${obj.tong} khớp</div>
+    <div class="hint">Sẽ cấp: ${esc(JSON.stringify(obj.se_cap))}</div>` +
+    `<div class="hint">Không khớp hoặc không cấp:</div><pre>${esc(obj.khong_khop_hoac_khong_cap.map(d =>
+      `${d.key}  expires_at=${d.expires_at}  khop=${d.khop}  ${d.ly_do}`).join("\n"))}</pre>`;
+}
+
+document.getElementById("key").addEventListener("input", veBanGhi);
+layDb().then(() => {
+  document.getElementById("nguon").textContent = cacKey().length + " key Cubase PR đã nạp";
+  veMau(); veTienDo(); veLog();
+});
+</script>
+</body>
+</html>

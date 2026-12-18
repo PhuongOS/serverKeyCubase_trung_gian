@@ -1,0 +1,16 @@
+services:
+  sever-cubase-v2:
+    build:
+      context: .
+      dockerfile: Dockerfile.v2
+    container_name: sever-cubase-v2
+    ports:
+      - "5000:5000"
+    env_file:
+      - .env.v2
+    environment:
+      - DATA_DIR=/app/data
+      - COOKIE_SECURE=false
+    volumes:
+      - ./data_v2:/app/data
+    restart: always

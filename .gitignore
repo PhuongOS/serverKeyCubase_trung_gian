@@ -1,0 +1,29 @@
+# Ignore environment files
+.env
+.env.v2
+key.json
+key-chuyen-doi.json
+
+# Du lieu SQLite & backup server v2 - KHONG commit
+data_v2/
+
+# Ignore Python cache
+__pycache__/
+*.py[cod]
+
+# Ignore OS-specific files
+.DS_Store
+Thumbs.db
+.gitnexus
+
+# Ban sao luu DB - CHUA du lieu that, KHONG commit
+backups/
+
+# Goi deploy dich vu chuyen doi (sinh ra tu 5 tep nguon)
+dich_vu_chuyen_doi/*.tar
+deployment.tar.gz
+
+# Moi truong ao & cache kiem thu
+venv/
+.venv/
+.pytest_cache/

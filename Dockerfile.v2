@@ -1,0 +1,22 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DATA_DIR=/app/data \
+    PORT=5000
+
+WORKDIR /app
+
+COPY requirements-v2.txt .
+RUN pip install --no-cache-dir -r requirements-v2.txt
+
+COPY server_v2 ./server_v2
+COPY run_server_v2.py .
+
+RUN mkdir -p /app/data/backups
+VOLUME ["/app/data"]
+
+EXPOSE 5000
+
+# 1 worker + 8 threads: an toàn tối đa cho SQLite WAL và giữ phiên cookie LPS Admin trong RAM
+CMD gunicorn --bind 0.0.0.0:${PORT:-5000} --workers 1 --threads 8 --timeout 120 --access-logfile - --error-logfile - "server_v2.app:create_app()"

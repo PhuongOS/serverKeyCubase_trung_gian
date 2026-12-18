@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>THP Pro — Bảng test cập nhật từ xa (LOCAL)</title>
+<style>
+  :root{
+    --bg:#0f1220; --card:#181c2e; --card2:#1f2438; --line:#2c3350;
+    --ink:#e7ebff; --dim:#9aa3c7; --acc:#5b8cff; --ok:#37d67a; --warn:#ffb020; --err:#ff5d6c;
+    --mono:"SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font:14px/1.5 system-ui,"Segoe UI",Roboto,sans-serif;padding:20px}
+  h1{font-size:19px;margin:0 0 2px}
+  .sub{color:var(--dim);font-size:12.5px;margin-bottom:18px}
+  .badge{display:inline-block;background:var(--card2);border:1px solid var(--line);
+         color:var(--dim);border-radius:99px;padding:2px 10px;font-size:11.5px;margin-left:6px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+  @media(max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+  .card h2{font-size:14px;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+  .card h2 .dot{width:8px;height:8px;border-radius:99px;background:var(--acc)}
+  label{display:block;color:var(--dim);font-size:12px;margin:8px 0 3px}
+  input,textarea,select{width:100%;background:var(--card2);border:1px solid var(--line);
+       color:var(--ink);border-radius:8px;padding:8px 10px;font:13px var(--mono)}
+  textarea{min-height:52px;resize:vertical}
+  .row{display:flex;gap:10px}.row>*{flex:1}
+  .chk{display:flex;align-items:center;gap:8px;margin-top:10px}
+  .chk input{width:auto}
+  button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:9px 14px;
+         font-weight:600;cursor:pointer;margin-top:12px}
+  button.ghost{background:var(--card2);border:1px solid var(--line);color:var(--ink)}
+  button:active{transform:translateY(1px)}
+  pre{background:#0b0e1a;border:1px solid var(--line);border-radius:8px;padding:11px;
+      overflow:auto;max-height:320px;font:12px var(--mono);white-space:pre-wrap;word-break:break-word}
+  .pill{font:12px var(--mono);padding:2px 8px;border-radius:6px}
+  .pill.ok{background:rgba(55,214,122,.15);color:var(--ok)}
+  .pill.err{background:rgba(255,93,108,.15);color:var(--err)}
+  .pill.warn{background:rgba(255,176,32,.15);color:var(--warn)}
+  .hint{color:var(--dim);font-size:11.5px;margin-top:6px}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;font:12.5px var(--mono);margin-top:8px}
+  .kv b{color:var(--dim);font-weight:500}
+</style>
+</head>
+<body>
+  <h1>THP Pro — Bảng test cập nhật từ xa
+    <span class="badge">LOCAL · DB trong bộ nhớ</span>
+    <span class="badge">token dev: <b>devtoken</b></span>
+  </h1>
+  <div class="sub">Server: <span id="base"></span> · Mọi thao tác chỉ nằm trong bộ nhớ tiến trình,
+     KHÔNG chạm Firebase production. Phản hồi được giải mã XOR ngay trên trang.</div>
+
+  <div class="grid">
+    <!-- CỘT TRÁI: hành động admin -->
+    <div>
+      <div class="card">
+        <h2><span class="dot"></span>Phát hành bản (publish)</h2>
+        <div class="row">
+          <div><label>version</label><input id="p_ver" value="1.9.0"></div>
+          <div><label>channel</label>
+            <select id="p_chan"><option>stable</option><option>beta</option><option>rollback</option></select>
+          </div>
+        </div>
+        <label>download_url (Drive/GitHub)</label>
+        <input id="p_url" value="https://drive.google.com/uc?export=download&id=DRIVE_ID_ABC">
+        <div class="row">
+          <div><label>file_id / tên tệp</label><input id="p_fid" value="Cubase_PR_1_9_0.7z"></div>
+          <div><label>file_size (byte)</label><input id="p_size" value="230000000"></div>
+        </div>
+        <label>sha256 (64 hex)</label>
+        <div class="row" style="gap:8px">
+          <input id="p_sha" value="">
+          <button class="ghost" style="flex:0 0 auto;margin-top:0" onclick="fillSha()">Điền mẫu 64×a</button>
+        </div>
+        <label>changelog</label>
+        <textarea id="p_log">Tính năng mới…</textarea>
+        <div class="row">
+          <div><label>min_supported_version (ép cập nhật nếu máy cũ hơn)</label><input id="p_min" value="1.8.0"></div>
+        </div>
+        <div class="chk"><input type="checkbox" id="p_mand"><label style="margin:0">mandatory (bắt buộc)</label></div>
+        <div class="chk"><input type="checkbox" id="p_down"><label style="margin:0">allow_downgrade (cho quay lui)</label></div>
+        <div class="chk"><input type="checkbox" id="p_nohash"><label style="margin:0">allow_no_hash (KHÔNG khuyến — bỏ qua sha256)</label></div>
+        <button onclick="publish()">Phát hành</button>
+        <div id="p_out"></div>
+      </div>
+
+      <div class="card">
+        <h2><span class="dot"></span>Phát dần (rollout %)</h2>
+        <div class="row">
+          <div><label>channel</label><input id="r_chan" value="stable"></div>
+          <div><label>percent (0–100)</label><input id="r_pct" value="25"></div>
+        </div>
+        <button onclick="rollout()">Đặt tỉ lệ</button>
+        <div id="r_out"></div>
+      </div>
+    </div>
+
+    <!-- CỘT PHẢI: mô phỏng client + xem -->
+    <div>
+      <div class="card">
+        <h2><span class="dot" style="background:var(--ok)"></span>Mô phỏng CLIENT kiểm cập nhật</h2>
+        <div class="row">
+          <div><label>current_version (máy đang có)</label><input id="c_ver" value="1.8.2"></div>
+          <div><label>channel</label>
+            <select id="c_chan"><option>stable</option><option>beta</option><option>rollback</option></select>
+          </div>
+        </div>
+        <div class="row">
+          <div><label>machine_id</label><input id="c_mid" value="MAY-TEST-01"></div>
+          <div><label>key</label><input id="c_key" value="CBPR-DEMO"></div>
+        </div>
+        <button onclick="checkUpdate()">Kiểm cập nhật</button>
+        <div id="c_out"></div>
+      </div>
+
+      <div class="card">
+        <h2><span class="dot" style="background:var(--warn)"></span>Xem hệ thống</h2>
+        <div class="row">
+          <button class="ghost" onclick="devices()">Máy nào ở bản nào</button>
+          <button class="ghost" onclick="channels()">Các kênh + rollout</button>
+          <button class="ghost" onclick="dump()">Soi DB (nhánh cũ còn nguyên?)</button>
+        </div>
+        <div id="v_out"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+const BASE = location.origin;
+const TOKEN = "devtoken";
+const XKEY = "plskey@lamphatstudio";
+document.getElementById("base").textContent = BASE;
+
+function fillSha(){ document.getElementById("p_sha").value = "a".repeat(64); }
+
+// Giải mã XOR + base64 -> object (client thật cũng làm y vậy)
+function xorDecode(b64){
+  let bin; try{ bin = atob((b64||"").trim()); }catch(e){ return {"_raw":b64}; }
+  let out = "";
+  for(let i=0;i<bin.length;i++) out += String.fromCharCode(bin.charCodeAt(i) ^ XKEY.charCodeAt(i%XKEY.length));
+  try{ return JSON.parse(decodeURIComponent(escape(out))); }catch(e){ return {"_raw":out}; }
+}
+
+function render(elId, obj, httpNote){
+  const el = document.getElementById(elId);
+  let pill = "";
+  if("update_available" in obj)
+    pill = obj.update_available ? '<span class="pill ok">CÓ BẢN</span>' : '<span class="pill warn">không có bản</span>';
+  if(obj.message && /unauthor|invalid|thieu|sai|loi|error/i.test(obj.message))
+    pill = '<span class="pill err">'+obj.message+'</span>';
+  el.innerHTML = (httpNote?('<div class="hint">'+httpNote+'</div>'):'') + pill +
+                 '<pre>'+escapeHtml(JSON.stringify(obj,null,2))+'</pre>';
+}
+function escapeHtml(s){return s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+
+async function getXor(path){
+  const r = await fetch(BASE+path);
+  return {obj: xorDecode(await r.text()), note:"HTTP "+r.status+"  "+path};
+}
+async function postXor(path, body){
+  const r = await fetch(BASE+path,{method:"POST",
+    headers:{"Content-Type":"application/json","Authorization":"Bearer "+TOKEN},
+    body:JSON.stringify(body)});
+  return {obj: xorDecode(await r.text()), note:"HTTP "+r.status+"  "+path};
+}
+
+async function publish(){
+  const body = {
+    version:val("p_ver"), channel:val("p_chan"),
+    download_url:val("p_url"), file_id:val("p_fid"), file_name:val("p_fid"),
+    file_size:Number(val("p_size"))||0, sha256:val("p_sha"),
+    changelog:val("p_log"), min_supported_version:val("p_min"),
+    mandatory:chk("p_mand"), allow_downgrade:chk("p_down"), allow_no_hash:chk("p_nohash")
+  };
+  const {obj,note} = await postXor("/admin/update/pc/publish", body);
+  render("p_out", obj, note);
+}
+async function rollout(){
+  const {obj,note} = await postXor("/admin/update/pc/rollout",
+    {channel:val("r_chan"), percent:Number(val("r_pct"))});
+  render("r_out", obj, note);
+}
+async function checkUpdate(){
+  const q = "?current_version="+enc("c_ver")+"&machine_id="+enc("c_mid")+
+            "&key="+enc("c_key")+"&channel="+enc("c_chan");
+  const {obj,note} = await getXor("/update/pc/manifest"+q);
+  render("c_out", obj, note);
+}
+async function devices(){ const {obj,note}=await getXor("/admin/update/pc/devices"); render("v_out",obj,note); }
+async function channels(){ const {obj,note}=await getXor("/admin/update/pc/channels"); render("v_out",obj,note); }
+async function dump(){
+  const r = await fetch(BASE+"/debug/_dump"); const obj = await r.json();
+  const note = "HTTP "+r.status+"  /debug/_dump  — kiểm updates_pc/latest, users, active, orders, payments còn nguyên";
+  render("v_out", obj, note);
+}
+const val=id=>document.getElementById(id).value;
+const chk=id=>document.getElementById(id).checked;
+const enc=id=>encodeURIComponent(val(id));
+</script>
+</body>
+</html>

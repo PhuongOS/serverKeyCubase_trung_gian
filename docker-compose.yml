@@ -1,0 +1,11 @@
+services:
+  web:
+    build: .
+    container_name: sever-cubase-app
+    ports:
+      - "5001:5000"
+    env_file:
+      - .env
+    volumes:
+      - ./key.json:/app/key.json:ro
+    restart: always
