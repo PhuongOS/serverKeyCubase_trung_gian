@@ -2,6 +2,7 @@
 """Admin REST API (/admin/api/*) có bảo vệ đăng nhập phiên, CSRF token, rate limit và audit log."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import secrets
@@ -11,23 +12,38 @@ from datetime import timedelta
 from functools import wraps
 from typing import Any
 
-from flask import Blueprint, jsonify, request, send_from_directory, session
+from flask import Blueprint, jsonify, request, send_file, send_from_directory, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from .backup_service import create_json_backup, list_backups
-from .config import DEFAULT_LPS_CUBASE_MAPPING, DEFAULT_LPS_REGISTRATION_POLICY, ServerConfig, TARGET_SOFTWARE_TYPE
+from .config import (
+    DEFAULT_LPS_CUBASE_MAPPING,
+    DEFAULT_LPS_REGISTRATION_POLICY,
+    DURATION_DAYS,
+    ServerConfig,
+    TARGET_SOFTWARE_TYPE,
+    VALID_LPS_REG_SCOPES,
+)
 from .db import Database, row_to_dict
+from .excel_reports import (
+    aggregate_monthly_stats,
+    build_email_supplemented_workbook,
+    build_monthly_keys_workbook,
+)
 from .importer import analyze_import, execute_import
 from .legacy_api import resolve_lps_registration
 from .license_logic import (
     build_lps_registration_signal,
     calculate_base_expiry_from_duration,
+    compute_pro_days_remaining,
     evaluate_entitlement,
     fmt_vn,
     generate_cbpr_key,
+    get_license_reg_rule,
     is_valid_email,
     normalize_email,
     normalize_key,
+    normalize_lps_registration_policy,
     now_vn,
     parse_vn_datetime,
     validate_lps_password,
@@ -78,8 +94,11 @@ def _serialize_license_summary(row: dict[str, Any], now, reg_policy: dict[str, A
         "pro_downgrade_at": ent["pro_downgrade_at"] or row.get("pro_downgrade_at"),
         "revoked": bool(row.get("revoked")),
         "skip_lps_registration": bool(row.get("skip_lps_registration")),
+        "require_lps_registration": bool(row.get("require_lps_registration")),
+        "lps_reg_rule": get_license_reg_rule(row),
         "has_lps_account": reg["has_lps_account"],
         "will_show_lps_form": reg["show_form"],
+        "target_scope": reg["target_scope"],
         "has_legacy_device": bool(row.get("legacy_machine_id") or row.get("legacy_hardware_id")),
         "has_lps_device": bool(row.get("lps_hwid_hash") or row.get("lps_fingerprint")),
         "has_lps_hwinfo": bool(row.get("lps_hardware_info_json")),
@@ -137,7 +156,29 @@ def create_admin_api_blueprint(
     lps_clients: dict[str, LpsAdminClient] = {}
 
     def _get_reg_policy() -> dict[str, Any]:
-        return {**DEFAULT_LPS_REGISTRATION_POLICY, **(db.get_setting("lps_registration_policy") or {})}
+        return normalize_lps_registration_policy(db.get_setting("lps_registration_policy"))
+
+    def _compute_missing_email_pool_stats(conn, reg_policy: dict[str, Any]) -> dict[str, Any]:
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_no_email,
+                SUM(CASE WHEN require_lps_registration = 1 AND skip_lps_registration = 0 THEN 1 ELSE 0 END) AS already_targeted,
+                SUM(CASE WHEN skip_lps_registration = 1 THEN 1 ELSE 0 END) AS exempt_count,
+                SUM(CASE WHEN require_lps_registration = 0 AND skip_lps_registration = 0 THEN 1 ELSE 0 END) AS available_count
+            FROM licenses
+            WHERE revoked = 0
+              AND (email IS NULL OR TRIM(email) = '')
+              AND lps_sync_status NOT IN ('SYNCED', 'DOWNGRADED')
+            """
+        ).fetchone()
+        return {
+            "total_without_email": int(row["total_no_email"] or 0),
+            "already_targeted_without_email": int(row["already_targeted"] or 0),
+            "exempt_without_email": int(row["exempt_count"] or 0),
+            "available_without_email": int(row["available_count"] or 0),
+            "current_target_scope": reg_policy.get("target_scope", "ALL"),
+        }
 
     def _get_lps_client() -> LpsAdminClient | None:
         sid = session.get("sid")
@@ -265,14 +306,19 @@ def create_admin_api_blueprint(
         pro_counts: Counter[str] = Counter()
         activated = unactivated = revoked = 0
         has_email = email_verified = has_password = has_lps_device = has_lps_hw8 = 0
-        has_lps_account = exempt_reg = will_show_form = 0
+        has_lps_account = exempt_reg = targeted_reg = will_show_form = 0
+        missing_email_targeted = missing_email_available = 0
+        legacy_issued_keys = 0
         expiring_7d = expiring_30d = due_downgrade = 0
 
         for r in rows:
             ent = evaluate_entitlement(r, now=now)
             reg = build_lps_registration_signal(r, policy=reg_policy)
             sync_counts[r.get("lps_sync_status") or "PENDING_EMAIL"] += 1
-            source_counts[r.get("source_type") or "LEGACY_IMPORT"] += 1
+            src = r.get("source_type") or "LEGACY_IMPORT"
+            source_counts[src] += 1
+            if src == "LEGACY_ISSUED":
+                legacy_issued_keys += 1
             if r.get("revoked"):
                 revoked += 1
             if r.get("activated"):
@@ -293,8 +339,22 @@ def create_admin_api_blueprint(
                 has_lps_account += 1
             if reg["exempt"]:
                 exempt_reg += 1
+            if reg["targeted"]:
+                targeted_reg += 1
             if reg["show_form"]:
                 will_show_form += 1
+            is_missing_email_pool = (
+                not r.get("revoked")
+                and not (r.get("email") or "").strip()
+                and (r.get("lps_sync_status") or "PENDING_EMAIL") not in ("SYNCED", "DOWNGRADED")
+            )
+            if is_missing_email_pool:
+                if r.get("skip_lps_registration"):
+                    pass
+                elif r.get("require_lps_registration"):
+                    missing_email_targeted += 1
+                else:
+                    missing_email_available += 1
 
             ps = ent["pro_status"]
             pro_counts[ps] += 1
@@ -322,6 +382,8 @@ def create_admin_api_blueprint(
                 "revoked_keys": revoked,
                 "has_email": has_email,
                 "missing_email": total - has_email,
+                "missing_email_targeted": missing_email_targeted,
+                "missing_email_available": missing_email_available,
                 "email_verified": email_verified,
                 "has_password": has_password,
                 "has_lps_device": has_lps_device,
@@ -344,10 +406,120 @@ def create_admin_api_blueprint(
                 "lps_admin_email": client.admin_email if (client and client.authenticated) else "",
                 "lps_live_checker_ready": bool(account_checker and account_checker.is_configured()),
                 "lps_registration_policy": reg_policy,
+                "target_scope": reg_policy.get("target_scope", "ALL"),
                 "has_lps_account": has_lps_account,
                 "exempt_registration": exempt_reg,
+                "targeted_registration": targeted_reg,
+                "legacy_issued_keys": legacy_issued_keys,
                 "will_show_lps_form": will_show_form,
             }
+        )
+
+    @bp.route("/stats/monthly", methods=["GET"])
+    @require_admin
+    def stats_monthly():
+        year = (request.args.get("year") or "ALL").strip()
+        source = (request.args.get("source") or "ALL").strip()
+        event_type = (request.args.get("event_type") or "ALL").strip().upper()
+        now = now_vn()
+        with db.readonly() as conn:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM licenses").fetchall()]
+            transactions = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM license_transactions ORDER BY created_at DESC, id DESC"
+                ).fetchall()
+            ]
+        data = aggregate_monthly_stats(
+            rows,
+            transactions=transactions,
+            year=year,
+            source_filter=source,
+            event_type=event_type,
+            now=now,
+        )
+        return jsonify({"ok": True, **data})
+
+    @bp.route("/reports/monthly-keys.xlsx", methods=["GET"])
+    @require_admin
+    def export_monthly_keys_excel():
+        year = (request.args.get("year") or "ALL").strip()
+        month = (request.args.get("month") or "").strip()
+        source = (request.args.get("source") or "ALL").strip()
+        event_type = (request.args.get("event_type") or "ALL").strip().upper()
+        now = now_vn()
+        with db.readonly() as conn:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM licenses").fetchall()]
+            transactions = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM license_transactions ORDER BY created_at DESC, id DESC"
+                ).fetchall()
+            ]
+        xlsx_bytes = build_monthly_keys_workbook(
+            rows,
+            transactions=transactions,
+            year=year,
+            month=month or None,
+            source_filter=source,
+            event_type=event_type,
+            now=now,
+        )
+        scope_tag = month or (year if year.upper() != "ALL" else "all")
+        filename = f"bao_cao_tong_hop_key_{scope_tag}_{now.strftime('%Y%m%d')}.xlsx"
+        db.log_audit(
+            actor=session["admin_user"],
+            action="EXPORT_MONTHLY_EXCEL",
+            ip_address=_client_ip(),
+            details={
+                "year": year,
+                "month": month,
+                "source": source,
+                "event_type": event_type,
+                "filename": filename,
+            },
+        )
+        return send_file(
+            io.BytesIO(xlsx_bytes),
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            as_attachment=True,
+            download_name=filename,
+        )
+
+    @bp.route("/reports/email-supplemented.xlsx", methods=["GET"])
+    @require_admin
+    def export_email_supplemented_excel():
+        verified_only = (request.args.get("verified_only") or "0").strip().lower() in ("1", "true", "yes")
+        sync_status = (request.args.get("sync_status") or "ALL").strip().upper()
+        include_passwords = (request.args.get("include_passwords") or "0").strip().lower() in ("1", "true", "yes")
+        now = now_vn()
+        with db.readonly() as conn:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM licenses").fetchall()]
+        xlsx_bytes, summary = build_email_supplemented_workbook(
+            rows,
+            verified_only=verified_only,
+            sync_status_filter=sync_status,
+            include_passwords=include_passwords,
+            now=now,
+        )
+        filename = f"tai_khoan_bo_sung_email_{now.strftime('%Y%m%d_%H%M')}.xlsx"
+        db.log_audit(
+            actor=session["admin_user"],
+            action="EXPORT_EMAIL_REPORT_WITH_PASSWORDS" if include_passwords else "EXPORT_EMAIL_REPORT",
+            ip_address=_client_ip(),
+            details={
+                "verified_only": verified_only,
+                "sync_status": sync_status,
+                "include_passwords": include_passwords,
+                "total_exported": summary["total_exported"],
+                "filename": filename,
+            },
+        )
+        return send_file(
+            io.BytesIO(xlsx_bytes),
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            as_attachment=True,
+            download_name=filename,
         )
 
     @bp.route("/lps-registration/toggle", methods=["POST"])
@@ -355,16 +527,33 @@ def create_admin_api_blueprint(
     def toggle_lps_registration():
         data = request.get_json(silent=True) or {}
         cur = _get_reg_policy()
-        new_enabled = bool(data["enabled"]) if "enabled" in data else (not bool(cur.get("enabled", True)))
-        cur["enabled"] = new_enabled
+        raw_scope = str(data.get("target_scope") or "").strip().upper()
+        if raw_scope:
+            if raw_scope not in VALID_LPS_REG_SCOPES:
+                return jsonify({"ok": False, "message": "Phạm vi không hợp lệ (OFF | SELECTED | ALL)"}), 400
+            cur["target_scope"] = raw_scope
+            cur["enabled"] = raw_scope != "OFF"
+        elif "enabled" in data:
+            new_enabled = bool(data["enabled"])
+            cur["enabled"] = new_enabled
+            cur["target_scope"] = "ALL" if new_enabled else "OFF"
+        else:
+            new_enabled = not bool(cur.get("enabled", True))
+            cur["enabled"] = new_enabled
+            cur["target_scope"] = "ALL" if new_enabled else "OFF"
         if "prompt_mode" in data and data["prompt_mode"] in ("mandatory", "optional"):
             cur["prompt_mode"] = data["prompt_mode"]
+        cur = normalize_lps_registration_policy(cur)
         db.set_setting("lps_registration_policy", cur)
         db.log_audit(
             actor=session["admin_user"],
             action="TOGGLE_LPS_REGISTRATION_FORM",
             ip_address=_client_ip(),
-            details={"enabled": new_enabled, "prompt_mode": cur.get("prompt_mode")},
+            details={
+                "enabled": cur["enabled"],
+                "target_scope": cur["target_scope"],
+                "prompt_mode": cur.get("prompt_mode"),
+            },
         )
         return jsonify({"ok": True, "lps_registration_policy": cur})
 
@@ -437,11 +626,13 @@ def create_admin_api_blueprint(
         reg_policy = _get_reg_policy()
         q = (request.args.get("q") or "").strip().lower()
         flt = (request.args.get("filter") or "all").strip()
+        sort = (request.args.get("sort") or "updated_desc").strip()
         page = max(1, int(request.args.get("page") or 1))
         page_size = min(200, max(10, int(request.args.get("page_size") or 50)))
 
+        order_sql = "created_at DESC, license_key ASC" if sort == "created_desc" else "updated_at DESC, license_key ASC"
         with db.readonly() as conn:
-            rows = [dict(r) for r in conn.execute("SELECT * FROM licenses ORDER BY updated_at DESC, license_key ASC").fetchall()]
+            rows = [dict(r) for r in conn.execute(f"SELECT * FROM licenses ORDER BY {order_sql}").fetchall()]
 
         items: list[dict[str, Any]] = []
         for r in rows:
@@ -485,6 +676,14 @@ def create_admin_api_blueprint(
                 continue
             elif flt == "revoked" and not s["revoked"]:
                 continue
+            elif flt == "targeted_reg" and not (s["require_lps_registration"] and not s["skip_lps_registration"]):
+                continue
+            elif flt == "will_show_form" and not s["will_show_lps_form"]:
+                continue
+            elif flt == "legacy_issued" and s["source_type"] != "LEGACY_ISSUED":
+                continue
+            elif flt == "unactivated" and s["activated"]:
+                continue
 
             items.append(s)
 
@@ -506,14 +705,36 @@ def create_admin_api_blueprint(
     @require_admin
     def create_license():
         data = request.get_json(silent=True) or {}
+        mode = str(data.get("mode") or "standard").strip().lower()
+        is_legacy_mode = mode == "legacy_key_only"
+
         customer_name = str(data.get("customer_name") or "").strip()
-        email = normalize_email(data.get("email")) or None
-        password = data.get("password")
+        email = None if is_legacy_mode else (normalize_email(data.get("email")) or None)
+        password = None if is_legacy_mode else (data.get("password") or None)
         duration = str(data.get("duration") or "Vĩnh viễn").strip()
+        custom_expires_raw = str(data.get("expires_at") or "").strip()
+        custom_pro_expires_raw = str(data.get("pro_expires_at") or "").strip()
+
+        if duration != "Ngày cụ thể" and duration not in DURATION_DAYS:
+            return jsonify({"ok": False, "message": f"Thời hạn bản nền không hợp lệ: {duration}"}), 400
+
+        pro_duration_in = str(data.get("pro_duration") or "").strip()
         is_pro = bool(data.get("is_pro", False))
         is_pro_perpetual = bool(data.get("is_pro_perpetual", False))
         pro_days = int(data.get("pro_days") or 0)
         notes = str(data.get("notes") or "").strip()
+        try:
+            amount_vnd = max(0, int(data.get("amount_vnd") or 0))
+        except (TypeError, ValueError):
+            amount_vnd = 0
+        quantity = int(data.get("quantity") or 1)
+        if quantity < 1 or quantity > 50:
+            return jsonify({"ok": False, "message": "Số lượng key mỗi lần tạo phải từ 1 đến 50"}), 400
+        if quantity > 1 and data.get("license_key"):
+            return jsonify({"ok": False, "message": "Không thể nhập key thủ công khi tạo hàng loạt"}), 400
+
+        skip_reg = bool(data.get("skip_lps_registration", False))
+        require_reg = bool(data.get("require_lps_registration", False)) and not skip_reg
 
         if email and not is_valid_email(email):
             return jsonify({"ok": False, "message": "Email không hợp lệ"}), 400
@@ -524,12 +745,71 @@ def create_admin_api_blueprint(
 
         now = now_vn()
         now_s = fmt_vn(now)
-        exp_dt, is_base_perp = calculate_base_expiry_from_duration(duration, now)
-        expires_str = fmt_vn(exp_dt) if exp_dt else None
 
+        def _parse_end_of_day(raw_str: str):
+            s = raw_str.strip()
+            if len(s) == 10 and s[4] == "-" and s[7] == "-":
+                s = f"{s} 23:59:59"
+            return parse_vn_datetime(s)
+
+        # Thời hạn bản nền (hỗ trợ chọn ngày hết hạn cụ thể)
+        if custom_expires_raw or duration == "Ngày cụ thể":
+            if not custom_expires_raw:
+                return jsonify({"ok": False, "message": "Vui lòng chọn ngày hết hạn bản nền cụ thể"}), 400
+            exp_dt = _parse_end_of_day(custom_expires_raw)
+            if exp_dt is None:
+                return jsonify({"ok": False, "message": "Ngày hết hạn bản nền không hợp lệ (YYYY-MM-DD hoặc YYYY-MM-DD HH:MM:SS)"}), 400
+            if exp_dt <= now:
+                return jsonify({"ok": False, "message": "Ngày hết hạn bản nền phải lớn hơn thời điểm hiện tại"}), 400
+            expires_str = fmt_vn(exp_dt)
+            is_base_perp = exp_dt.year >= 2100
+            if duration == "Ngày cụ thể":
+                duration = "Vĩnh viễn" if is_base_perp else f"Đến {expires_str[:10]}"
+        elif is_legacy_mode:
+            # Khớp server cũ: key chưa kích hoạt để expires_at = NULL, chỉ bắt đầu đếm hạn khi khách kích hoạt
+            is_base_perp = duration == "Vĩnh viễn"
+            expires_str = None
+        else:
+            exp_dt, is_base_perp = calculate_base_expiry_from_duration(duration, now)
+            expires_str = fmt_vn(exp_dt) if exp_dt else None
+
+        # Thời hạn gói Pro (hỗ trợ chọn ngày hết hạn Pro cụ thể hoặc preset server cũ)
         pro_expires_str = None
         pro_duration = None
-        if is_pro:
+        if pro_duration_in == "Ngày cụ thể" or (custom_pro_expires_raw and pro_duration_in not in ("Không có", "Vĩnh viễn")):
+            if not custom_pro_expires_raw:
+                return jsonify({"ok": False, "message": "Vui lòng chọn ngày hết hạn gói Pro cụ thể"}), 400
+            pe_dt = _parse_end_of_day(custom_pro_expires_raw)
+            if pe_dt is None:
+                return jsonify({"ok": False, "message": "Ngày hết hạn Pro không hợp lệ (YYYY-MM-DD hoặc YYYY-MM-DD HH:MM:SS)"}), 400
+            if pe_dt <= now:
+                return jsonify({"ok": False, "message": "Ngày hết hạn Pro phải lớn hơn thời điểm hiện tại"}), 400
+            is_pro = True
+            is_pro_perpetual = pe_dt.year >= 2100
+            pro_expires_str = fmt_vn(pe_dt)
+            days_left = max(1, (pe_dt.date() - now.date()).days)
+            pro_duration = "Vĩnh viễn" if is_pro_perpetual else f"{days_left} ngày (đến {pro_expires_str[:10]})"
+        elif pro_duration_in and pro_duration_in != "Không có":
+            if pro_duration_in == "Vĩnh viễn":
+                is_pro = True
+                is_pro_perpetual = True
+                pro_duration = "Vĩnh viễn"
+                pro_expires_str = fmt_vn(now + timedelta(days=36500))
+            elif pro_duration_in in DURATION_DAYS:
+                is_pro = True
+                is_pro_perpetual = False
+                pro_duration = pro_duration_in
+                pro_expires_str = fmt_vn(now + timedelta(days=DURATION_DAYS[pro_duration_in]))
+            elif pro_duration_in == "Tùy chỉnh":
+                if pro_days <= 0:
+                    return jsonify({"ok": False, "message": "Nhập số ngày Pro tùy chỉnh > 0"}), 400
+                is_pro = True
+                is_pro_perpetual = False
+                pro_duration = f"{pro_days} ngày"
+                pro_expires_str = fmt_vn(now + timedelta(days=pro_days))
+            else:
+                return jsonify({"ok": False, "message": f"Gói Pro không hợp lệ: {pro_duration_in}"}), 400
+        elif is_pro:
             if is_pro_perpetual:
                 pro_duration = "Vĩnh viễn"
                 pro_expires_str = fmt_vn(now + timedelta(days=36500))
@@ -539,57 +819,266 @@ def create_admin_api_blueprint(
             else:
                 return jsonify({"ok": False, "message": "Chọn số ngày Pro > 0 hoặc Pro vĩnh viễn"}), 400
 
+        reg_policy = _get_reg_policy()
+        created_rows: list[dict[str, Any]] = []
         with db.transaction() as conn:
-            key = normalize_key(data.get("license_key")) or generate_cbpr_key()
-            if not key.startswith("CBPR-"):
-                return jsonify({"ok": False, "message": "Key phải bắt đầu bằng CBPR-"}), 400
-            if conn.execute("SELECT 1 FROM licenses WHERE license_key = ?", (key,)).fetchone():
-                return jsonify({"ok": False, "message": f"Key {key} đã tồn tại"}), 409
+            for idx in range(quantity):
+                if quantity == 1 and data.get("license_key"):
+                    key = normalize_key(data.get("license_key"))
+                    if not key.startswith("CBPR-"):
+                        return jsonify({"ok": False, "message": "Key phải bắt đầu bằng CBPR-"}), 400
+                    if conn.execute("SELECT 1 FROM licenses WHERE license_key = ?", (key,)).fetchone():
+                        return jsonify({"ok": False, "message": f"Key {key} đã tồn tại"}), 409
+                else:
+                    key = generate_cbpr_key()
+                    while conn.execute("SELECT 1 FROM licenses WHERE license_key = ?", (key,)).fetchone():
+                        key = generate_cbpr_key()
 
-            row_data: dict[str, Any] = {
-                "license_key": key,
-                "source_type": "ADMIN_CREATED",
-                "software_type": TARGET_SOFTWARE_TYPE,
-                "created_by": session["admin_user"],
-                "created_at": now_s,
-                "customer_name": customer_name,
-                "email": email,
-                "email_verified": 1 if data.get("email_verified") else 0,
-                "password_plaintext": password or None,
-                "password_hash": generate_password_hash(password) if password else None,
-                "auth_mode": "EMAIL_PASSWORD" if (email and password) else ("KEY_WITH_EMAIL" if email else "KEY_ONLY"),
-                "activated": 0,
-                "duration": duration,
-                "expires_at": expires_str,
-                "is_base_perpetual": 1 if is_base_perp else 0,
-                "is_pro": 1 if is_pro else 0,
-                "pro_duration": pro_duration,
-                "pro_expires_at": pro_expires_str,
-                "is_pro_perpetual": 1 if (is_pro and is_pro_perpetual) else 0,
-                "pro_expired": 0,
-                "revoked": 0,
-                "lps_tier": "PRO" if is_pro else "BASIC",
-                "lps_sync_status": "READY_TO_SYNC" if email else "PENDING_EMAIL",
-                "notes": notes,
-                "updated_at": now_s,
-            }
-            ent = evaluate_entitlement(row_data, now=now)
-            row_data["pro_downgrade_at"] = ent["pro_downgrade_at"]
+                item_name = f"{customer_name} #{idx + 1}" if (customer_name and quantity > 1) else customer_name
+                row_data: dict[str, Any] = {
+                    "license_key": key,
+                    "source_type": "LEGACY_ISSUED" if is_legacy_mode else "ADMIN_CREATED",
+                    "software_type": TARGET_SOFTWARE_TYPE,
+                    "created_by": session["admin_user"],
+                    "created_at": now_s,
+                    "customer_name": item_name,
+                    "email": email,
+                    "email_verified": 1 if (not is_legacy_mode and data.get("email_verified")) else 0,
+                    "password_plaintext": password,
+                    "password_hash": generate_password_hash(password) if password else None,
+                    "auth_mode": "EMAIL_PASSWORD" if (email and password) else ("KEY_WITH_EMAIL" if email else "KEY_ONLY"),
+                    "activated": 0,
+                    "duration": duration,
+                    "expires_at": expires_str,
+                    "is_base_perpetual": 1 if is_base_perp else 0,
+                    "is_pro": 1 if is_pro else 0,
+                    "pro_duration": pro_duration,
+                    "pro_expires_at": pro_expires_str,
+                    "is_pro_perpetual": 1 if (is_pro and is_pro_perpetual) else 0,
+                    "pro_expired": 0,
+                    "revoked": 0,
+                    "lps_tier": "PRO" if is_pro else "BASIC",
+                    "lps_sync_status": "READY_TO_SYNC" if email else "PENDING_EMAIL",
+                    "skip_lps_registration": 1 if skip_reg else 0,
+                    "require_lps_registration": 1 if require_reg else 0,
+                    "notes": notes,
+                    "updated_at": now_s,
+                }
+                ent = evaluate_entitlement(row_data, now=now)
+                row_data["pro_downgrade_at"] = ent["pro_downgrade_at"]
 
-            cols = list(row_data.keys())
-            conn.execute(
-                f"INSERT INTO licenses ({', '.join(cols)}) VALUES ({', '.join(['?'] * len(cols))})",
-                [row_data[c] for c in cols],
-            )
+                cols = list(row_data.keys())
+                conn.execute(
+                    f"INSERT INTO licenses ({', '.join(cols)}) VALUES ({', '.join(['?'] * len(cols))})",
+                    [row_data[c] for c in cols],
+                )
+                db.record_transaction(
+                    license_key=key,
+                    event_type="NEW_PURCHASE",
+                    customer_name=item_name,
+                    email=email,
+                    source_type=row_data["source_type"],
+                    package_label=(pro_duration or "Pro") if is_pro else duration,
+                    days_added=int(pro_days or 0) if (is_pro and not is_pro_perpetual and pro_days > 0) else 0,
+                    old_pro_expires_at=None,
+                    new_pro_expires_at=pro_expires_str if is_pro else None,
+                    amount_vnd=amount_vnd,
+                    note=notes or ("Tạo key mẫu cũ" if is_legacy_mode else "Tạo key mới"),
+                    actor=session["admin_user"],
+                    created_at=now_s,
+                    conn=conn,
+                )
+                created_rows.append(row_data)
+
             db.log_audit(
                 actor=session["admin_user"],
-                action="ADMIN_CREATE_KEY",
-                target_key=key,
+                action="ADMIN_CREATE_LEGACY_KEY" if is_legacy_mode else "ADMIN_CREATE_KEY",
+                target_key=created_rows[0]["license_key"] if quantity == 1 else f"BATCH:{quantity}",
                 ip_address=_client_ip(),
-                details={"email": email, "duration": duration, "is_pro": is_pro, "pro_days": pro_days},
+                details={
+                    "mode": mode,
+                    "count": quantity,
+                    "keys": [r["license_key"] for r in created_rows],
+                    "email": email,
+                    "duration": duration,
+                    "is_pro": is_pro,
+                    "pro_duration": pro_duration,
+                    "require_lps_registration": require_reg,
+                },
                 conn=conn,
             )
-        return jsonify({"ok": True, "item": _serialize_license_detail(row_data, now)}), 201
+
+        serialized = [_serialize_license_detail(r, now, reg_policy=reg_policy) for r in created_rows]
+        return jsonify({"ok": True, "item": serialized[0], "items": serialized, "count": len(serialized)}), 201
+
+    @bp.route("/licenses/bulk-lps-registration", methods=["POST"])
+    @require_admin
+    def bulk_lps_registration():
+        """Chỉ định hàng loạt quy tắc yêu cầu bổ sung Email theo danh sách key hoặc theo mốc/số lượng N."""
+        data = request.get_json(silent=True) or {}
+        rule = str(data.get("rule") or "").strip().lower()
+        if rule not in ("require", "default", "exempt"):
+            return jsonify({"ok": False, "message": "Quy tắc không hợp lệ (require | default | exempt)"}), 400
+
+        dry_run = bool(data.get("dry_run", False))
+        auto_switch_to_selected = bool(data.get("auto_switch_to_selected", False))
+        keys_in = data.get("keys")
+        flt = data.get("filter") if isinstance(data.get("filter"), dict) else None
+
+        if not keys_in and not flt:
+            return jsonify({"ok": False, "message": "Cần cung cấp danh sách keys hoặc bộ lọc filter"}), 400
+
+        req_val = 1 if rule == "require" else 0
+        skip_val = 1 if rule == "exempt" else 0
+        now = now_vn()
+        now_s = fmt_vn(now)
+        reg_policy = _get_reg_policy()
+        auto_switched = False
+
+        select_cols = (
+            "license_key, customer_name, email, source_type, created_at, activated, "
+            "last_seen_at, is_pro, pro_duration, pro_expires_at, is_pro_perpetual, "
+            "require_lps_registration, skip_lps_registration"
+        )
+        order_map = {
+            "last_seen_desc": "COALESCE(last_seen_at, '') DESC, COALESCE(created_at, '') DESC, license_key ASC",
+            "created_desc": "COALESCE(created_at, '') DESC, license_key ASC",
+            "created_asc": "COALESCE(created_at, '') ASC, license_key ASC",
+            "pro_first": "is_pro DESC, is_pro_perpetual DESC, COALESCE(pro_expires_at, '') DESC, COALESCE(last_seen_at, '') DESC, license_key ASC",
+            "random": "RANDOM()",
+        }
+
+        with db.transaction() as conn:
+            if isinstance(keys_in, list) and keys_in:
+                norm_keys = [normalize_key(k) for k in keys_in if normalize_key(k)]
+                if not norm_keys:
+                    return jsonify({"ok": False, "message": "Danh sách key trống"}), 400
+                placeholders = ", ".join(["?"] * len(norm_keys))
+                matched_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT {select_cols} FROM licenses WHERE license_key IN ({placeholders}) ORDER BY COALESCE(last_seen_at, '') DESC, created_at DESC",
+                        norm_keys,
+                    ).fetchall()
+                ]
+            else:
+                sql = f"SELECT {select_cols} FROM licenses WHERE revoked = 0"
+                params: list[Any] = []
+                created_from = str(flt.get("created_from") or "").strip()
+                created_to = str(flt.get("created_to") or "").strip()
+                src = str(flt.get("source_type") or "ALL").strip()
+                only_without_email = bool(flt.get("only_without_email", True))
+                only_activated = bool(flt.get("only_activated", False))
+                only_pro = bool(flt.get("only_pro", False))
+                only_not_targeted = bool(flt.get("only_not_targeted", rule == "require"))
+                order_by = str(flt.get("order_by") or "last_seen_desc").strip().lower()
+                if order_by not in order_map:
+                    return jsonify({"ok": False, "message": f"Thứ tự sắp xếp không hợp lệ: {order_by}"}), 400
+                limit = int(flt.get("limit") or 0)
+
+                if created_from:
+                    ts_from = f"{created_from} 00:00:00" if len(created_from) == 10 else created_from
+                    sql += " AND COALESCE(created_at, '') >= ?"
+                    params.append(ts_from)
+                if created_to:
+                    ts_to = f"{created_to} 23:59:59" if len(created_to) == 10 else created_to
+                    sql += " AND COALESCE(created_at, '') <= ?"
+                    params.append(ts_to)
+                if src and src != "ALL":
+                    sql += " AND source_type = ?"
+                    params.append(src)
+                if only_without_email:
+                    sql += " AND (email IS NULL OR TRIM(email) = '') AND lps_sync_status NOT IN ('SYNCED', 'DOWNGRADED')"
+                if only_activated:
+                    sql += " AND activated = 1"
+                if only_pro:
+                    sql += " AND is_pro = 1"
+                if only_not_targeted:
+                    sql += " AND require_lps_registration = 0 AND skip_lps_registration = 0"
+                sql += f" ORDER BY {order_map[order_by]}"
+                if limit > 0:
+                    sql += " LIMIT ?"
+                    params.append(min(1000, limit))
+                matched_rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+            target_keys = [r["license_key"] for r in matched_rows]
+            updated_count = 0
+            if not dry_run and target_keys:
+                placeholders = ", ".join(["?"] * len(target_keys))
+                cur_exec = conn.execute(
+                    f"""
+                    UPDATE licenses
+                    SET require_lps_registration = ?, skip_lps_registration = ?, updated_at = ?
+                    WHERE license_key IN ({placeholders})
+                    """,
+                    [req_val, skip_val, now_s, *target_keys],
+                )
+                updated_count = cur_exec.rowcount
+                if auto_switch_to_selected and rule == "require" and updated_count > 0 and reg_policy.get("target_scope") != "SELECTED":
+                    reg_policy = normalize_lps_registration_policy({**reg_policy, "target_scope": "SELECTED", "enabled": True})
+                    conn.execute(
+                        """
+                        INSERT INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                        """,
+                        ("lps_registration_policy", json.dumps(reg_policy, ensure_ascii=False), now_s),
+                    )
+                    auto_switched = True
+                db.log_audit(
+                    actor=session["admin_user"],
+                    action="ADMIN_BULK_LPS_REG_RULE",
+                    target_key=target_keys[0] if len(target_keys) == 1 else f"BATCH:{len(target_keys)}",
+                    ip_address=_client_ip(),
+                    details={
+                        "rule": rule,
+                        "updated_count": updated_count,
+                        "mode": "keys" if keys_in else "filter",
+                        "filter": flt if not keys_in else None,
+                        "auto_switched_to_selected": auto_switched,
+                    },
+                    conn=conn,
+                )
+
+            pool_stats = _compute_missing_email_pool_stats(conn, reg_policy)
+
+        sample_out = []
+        for r in matched_rows[:200]:
+            pro_eval = compute_pro_days_remaining(
+                is_pro=bool(r.get("is_pro")),
+                pro_expires_at=r.get("pro_expires_at"),
+                pro_duration=r.get("pro_duration"),
+                is_pro_perpetual_flag=bool(r.get("is_pro_perpetual")),
+                now=now,
+            )
+            sample_out.append(
+                {
+                    "license_key": r["license_key"],
+                    "customer_name": r.get("customer_name") or "",
+                    "email": r.get("email"),
+                    "source_type": r.get("source_type"),
+                    "created_at": r.get("created_at"),
+                    "activated": bool(r.get("activated")),
+                    "last_seen_at": r.get("last_seen_at"),
+                    "is_pro": pro_eval["is_pro_active"],
+                    "pro_status": pro_eval["pro_status"],
+                    "pro_days_remaining": pro_eval["pro_days_remaining"],
+                    "require_lps_registration": bool(r.get("require_lps_registration")),
+                }
+            )
+
+        return jsonify(
+            {
+                "ok": True,
+                "dry_run": dry_run,
+                "rule": rule,
+                "matched_count": len(target_keys),
+                "updated_count": updated_count,
+                "auto_switched_to_selected": auto_switched,
+                "pool_stats": pool_stats,
+                "keys": target_keys,
+                "sample": sample_out,
+            }
+        )
 
     @bp.route("/licenses/<key>", methods=["GET"])
     @require_admin
@@ -607,9 +1096,177 @@ def create_admin_api_blueprint(
                     (norm,),
                 ).fetchall()
             ]
+            transactions = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM license_transactions WHERE license_key = ? ORDER BY created_at DESC, id DESC LIMIT 50",
+                    (norm,),
+                ).fetchall()
+            ]
         for a in audits:
             a["details"] = _parse_json_safe(a.pop("details_json", None))
-        return jsonify({"ok": True, "item": _serialize_license_detail(row, now, reg_policy=_get_reg_policy()), "audit_logs": audits})
+        return jsonify(
+            {
+                "ok": True,
+                "item": _serialize_license_detail(row, now, reg_policy=_get_reg_policy()),
+                "audit_logs": audits,
+                "transactions": transactions,
+            }
+        )
+
+    @bp.route("/licenses/<key>/transactions", methods=["GET"])
+    @require_admin
+    def get_license_transactions(key: str):
+        norm = normalize_key(key)
+        with db.readonly() as conn:
+            row = conn.execute("SELECT 1 FROM licenses WHERE license_key = ?", (norm,)).fetchone()
+            txs = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM license_transactions WHERE license_key = ? ORDER BY created_at DESC, id DESC LIMIT 100",
+                    (norm,),
+                ).fetchall()
+            ]
+        if not row and not txs:
+            return jsonify({"ok": False, "message": "Không tìm thấy key"}), 404
+        return jsonify({"ok": True, "license_key": norm, "transactions": txs})
+
+    @bp.route("/licenses/<key>", methods=["DELETE"])
+    @require_admin
+    def delete_license(key: str):
+        norm = normalize_key(key)
+        body = request.get_json(silent=True) or {}
+        force = (
+            (request.args.get("force") or "").strip().lower() in ("1", "true", "yes")
+            or bool(body.get("force", False))
+        )
+        with db.transaction() as conn:
+            row = row_to_dict(conn.execute("SELECT * FROM licenses WHERE license_key = ?", (norm,)).fetchone())
+            if not row:
+                return jsonify({"ok": False, "message": "Không tìm thấy key"}), 404
+            if row.get("lps_sync_status") in ("SYNCED", "DOWNGRADED") and not force:
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "requires_force": True,
+                            "lps_sync_status": row.get("lps_sync_status"),
+                            "message": (
+                                f"Key {norm} đang ở trạng thái {row.get('lps_sync_status')} trên LPS Center. "
+                                "Vui lòng xác nhận xóa bắt buộc (force=true) nếu chắc chắn muốn xóa khỏi server cục bộ."
+                            ),
+                        }
+                    ),
+                    409,
+                )
+            snapshot = {
+                "license_key": row.get("license_key"),
+                "customer_name": row.get("customer_name"),
+                "email": row.get("email"),
+                "source_type": row.get("source_type"),
+                "software_type": row.get("software_type"),
+                "duration": row.get("duration"),
+                "expires_at": row.get("expires_at"),
+                "is_pro": row.get("is_pro"),
+                "pro_duration": row.get("pro_duration"),
+                "pro_expires_at": row.get("pro_expires_at"),
+                "activated": row.get("activated"),
+                "lps_sync_status": row.get("lps_sync_status"),
+                "lps_license_id": row.get("lps_license_id"),
+                "created_at": row.get("created_at"),
+                "notes": row.get("notes"),
+            }
+            conn.execute("DELETE FROM licenses WHERE license_key = ?", (norm,))
+            db.log_audit(
+                actor=session["admin_user"],
+                action="ADMIN_DELETE_LICENSE",
+                target_key=norm,
+                ip_address=_client_ip(),
+                details={"force": force, "snapshot": snapshot},
+                conn=conn,
+            )
+        if account_checker and row.get("email"):
+            account_checker.clear_cache(row.get("email"))
+        return jsonify({"ok": True, "deleted_key": norm, "message": f"Đã xóa key {norm}"})
+
+    @bp.route("/licenses/bulk-delete", methods=["POST"])
+    @require_admin
+    def bulk_delete_licenses():
+        data = request.get_json(silent=True) or {}
+        raw_keys = data.get("keys")
+        if not isinstance(raw_keys, list) or not raw_keys:
+            return jsonify({"ok": False, "message": "Vui lòng chọn ít nhất 1 key để xóa"}), 400
+        if len(raw_keys) > 200:
+            return jsonify({"ok": False, "message": "Chỉ cho phép xóa tối đa 200 key mỗi lần"}), 400
+        force = bool(data.get("force", False))
+
+        seen: set[str] = set()
+        norm_keys: list[str] = []
+        for k in raw_keys:
+            nk = normalize_key(k)
+            if nk and nk not in seen:
+                seen.add(nk)
+                norm_keys.append(nk)
+        if not norm_keys:
+            return jsonify({"ok": False, "message": "Danh sách key không hợp lệ"}), 400
+
+        deleted_keys: list[str] = []
+        skipped_synced: list[str] = []
+        not_found: list[str] = []
+        deleted_emails: list[str] = []
+        snapshots: list[dict[str, Any]] = []
+
+        with db.transaction() as conn:
+            for nk in norm_keys:
+                row = row_to_dict(conn.execute("SELECT * FROM licenses WHERE license_key = ?", (nk,)).fetchone())
+                if not row:
+                    not_found.append(nk)
+                    continue
+                if row.get("lps_sync_status") in ("SYNCED", "DOWNGRADED") and not force:
+                    skipped_synced.append(nk)
+                    continue
+                conn.execute("DELETE FROM licenses WHERE license_key = ?", (nk,))
+                deleted_keys.append(nk)
+                if row.get("email"):
+                    deleted_emails.append(str(row["email"]))
+                snapshots.append(
+                    {
+                        "license_key": nk,
+                        "customer_name": row.get("customer_name"),
+                        "email": row.get("email"),
+                        "lps_sync_status": row.get("lps_sync_status"),
+                    }
+                )
+            if deleted_keys:
+                db.log_audit(
+                    actor=session["admin_user"],
+                    action="ADMIN_BULK_DELETE_LICENSE",
+                    target_key=f"BATCH:{len(deleted_keys)}",
+                    ip_address=_client_ip(),
+                    details={
+                        "force": force,
+                        "deleted_count": len(deleted_keys),
+                        "deleted_keys": deleted_keys,
+                        "skipped_synced": skipped_synced,
+                        "not_found": not_found,
+                        "snapshots": snapshots[:50],
+                    },
+                    conn=conn,
+                )
+
+        if account_checker:
+            for em in deleted_emails:
+                account_checker.clear_cache(em)
+
+        return jsonify(
+            {
+                "ok": True,
+                "deleted_count": len(deleted_keys),
+                "deleted_keys": deleted_keys,
+                "skipped_synced": skipped_synced,
+                "not_found": not_found,
+            }
+        )
 
     @bp.route("/licenses/<key>/check-lps", methods=["POST"])
     @require_admin
@@ -692,6 +1349,20 @@ def create_admin_api_blueprint(
                 updates["notes"] = str(data["notes"] or "").strip()
                 changed_fields.append("notes")
 
+            if "duration" in data:
+                dur_val = str(data["duration"] or "").strip()
+                if dur_val:
+                    updates["duration"] = dur_val
+                    if dur_val == "Vĩnh viễn":
+                        updates["is_base_perpetual"] = 1
+                    changed_fields.append("duration")
+
+            if "software_type" in data:
+                sw_val = str(data["software_type"] or "").strip()
+                if sw_val:
+                    updates["software_type"] = sw_val
+                    changed_fields.append("software_type")
+
             if "email" in data:
                 new_email = normalize_email(data["email"]) or None
                 if new_email and not is_valid_email(new_email):
@@ -707,9 +1378,26 @@ def create_admin_api_blueprint(
                 if account_checker:
                     account_checker.clear_cache(new_email or row.get("email"))
 
-            if "skip_lps_registration" in data:
-                updates["skip_lps_registration"] = 1 if data["skip_lps_registration"] else 0
-                changed_fields.append("skip_lps_registration")
+            if "lps_reg_rule" in data:
+                rule_val = str(data["lps_reg_rule"] or "default").strip().lower()
+                if rule_val not in ("default", "require", "exempt"):
+                    return jsonify({"ok": False, "message": "Quy tắc lps_reg_rule không hợp lệ"}), 400
+                updates["require_lps_registration"] = 1 if rule_val == "require" else 0
+                updates["skip_lps_registration"] = 1 if rule_val == "exempt" else 0
+                changed_fields.append(f"lps_reg_rule:{rule_val}")
+            else:
+                if "skip_lps_registration" in data:
+                    is_skip = 1 if data["skip_lps_registration"] else 0
+                    updates["skip_lps_registration"] = is_skip
+                    if is_skip:
+                        updates["require_lps_registration"] = 0
+                    changed_fields.append("skip_lps_registration")
+                if "require_lps_registration" in data:
+                    is_req = 1 if data["require_lps_registration"] else 0
+                    updates["require_lps_registration"] = is_req
+                    if is_req:
+                        updates["skip_lps_registration"] = 0
+                    changed_fields.append("require_lps_registration")
 
             if "email_verified" in data:
                 updates["email_verified"] = 1 if data["email_verified"] else 0
@@ -774,6 +1462,7 @@ def create_admin_api_blueprint(
                         updates["pro_expired"] = 0
                 changed_fields.append("pro_expires_at")
 
+            pro_add_tx_info: dict[str, Any] | None = None
             if "pro_add_days" in data and int(data["pro_add_days"] or 0) > 0:
                 add_days = int(data["pro_add_days"])
                 cur_ent = evaluate_entitlement({**row, **updates}, now=now)
@@ -785,6 +1474,15 @@ def create_admin_api_blueprint(
                 updates["pro_expires_at"] = fmt_vn(new_pe)
                 updates["pro_duration"] = f"+{add_days} ngày"
                 changed_fields.append(f"pro_add_days:{add_days}")
+                had_pro_before = bool(row.get("is_pro")) or bool(row.get("pro_expires_at"))
+                pro_add_tx_info = {
+                    "event_type": "PRO_RENEWAL" if had_pro_before else "PRO_UPGRADE",
+                    "days_added": add_days,
+                    "package_label": f"+{add_days} ngày",
+                    "old_pro_expires_at": row.get("pro_expires_at"),
+                    "new_pro_expires_at": updates["pro_expires_at"],
+                    "note": str(data.get("renew_note") or "Cộng ngày Pro từ form Sửa key").strip(),
+                }
 
             if "lps_sync_status" in data:
                 allowed_statuses = ("PENDING_EMAIL", "READY_TO_SYNC", "SYNCED", "DOWNGRADED", "EXPIRED_SKIP", "ERROR")
@@ -806,6 +1504,24 @@ def create_admin_api_blueprint(
             conn.execute(f"UPDATE licenses SET {set_sql} WHERE license_key = ?", [*updates.values(), norm])
             final_row = {**row, **updates}
 
+            if pro_add_tx_info:
+                db.record_transaction(
+                    license_key=norm,
+                    event_type=pro_add_tx_info["event_type"],
+                    customer_name=final_row.get("customer_name") or "",
+                    email=final_row.get("email"),
+                    source_type=final_row.get("source_type") or "",
+                    package_label=pro_add_tx_info["package_label"],
+                    days_added=pro_add_tx_info["days_added"],
+                    old_pro_expires_at=pro_add_tx_info["old_pro_expires_at"],
+                    new_pro_expires_at=pro_add_tx_info["new_pro_expires_at"],
+                    amount_vnd=0,
+                    note=pro_add_tx_info["note"],
+                    actor=session["admin_user"],
+                    created_at=now_s,
+                    conn=conn,
+                )
+
             db.log_audit(
                 actor=session["admin_user"],
                 action="ADMIN_UPDATE_LICENSE",
@@ -816,6 +1532,152 @@ def create_admin_api_blueprint(
             )
 
         return jsonify({"ok": True, "item": _serialize_license_detail(final_row, now, reg_policy=_get_reg_policy())})
+
+    @bp.route("/licenses/<key>/renew-pro", methods=["POST"])
+    @require_admin
+    def renew_license_pro(key: str):
+        norm = normalize_key(key)
+        data = request.get_json(silent=True) or {}
+        mode = str(data.get("mode") or "preset").strip().lower()
+        calc_from = str(data.get("calc_from") or "auto").strip().lower()
+        if calc_from not in ("auto", "now"):
+            return jsonify({"ok": False, "message": "calc_from phải là 'auto' hoặc 'now'"}), 400
+        try:
+            amount_vnd = max(0, int(data.get("amount_vnd") or 0))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "message": "Số tiền (amount_vnd) không hợp lệ"}), 400
+        note = str(data.get("note") or "").strip()
+
+        now = now_vn()
+        now_s = fmt_vn(now)
+
+        with db.transaction() as conn:
+            row = row_to_dict(conn.execute("SELECT * FROM licenses WHERE license_key = ?", (norm,)).fetchone())
+            if not row:
+                return jsonify({"ok": False, "message": "Không tìm thấy key"}), 404
+
+            cur_ent = evaluate_entitlement(row, now=now)
+            old_pro_expires_at = row.get("pro_expires_at")
+            had_pro_before = bool(row.get("is_pro")) or bool(old_pro_expires_at)
+
+            if calc_from == "auto" and cur_ent["is_pro_active"] and not cur_ent["is_pro_perpetual"] and cur_ent["pro_expires_dt"]:
+                base_start = cur_ent["pro_expires_dt"]
+            else:
+                base_start = now
+
+            if mode == "preset":
+                preset = str(data.get("preset") or "").strip()
+                if preset == "Vĩnh viễn":
+                    is_pro_perp = True
+                    days_added = 36500
+                    new_pe = now + timedelta(days=36500)
+                    package_label = "Vĩnh viễn"
+                elif preset in DURATION_DAYS:
+                    days_added = int(DURATION_DAYS[preset])
+                    new_pe = base_start + timedelta(days=days_added)
+                    is_pro_perp = new_pe.year >= 2100
+                    package_label = preset
+                else:
+                    return jsonify({"ok": False, "message": f"Gói gia hạn Pro không hợp lệ: {preset}"}), 400
+            elif mode == "add_days":
+                try:
+                    days_added = int(data.get("days") or 0)
+                except (TypeError, ValueError):
+                    return jsonify({"ok": False, "message": "Số ngày cộng thêm không hợp lệ"}), 400
+                if days_added <= 0 or days_added > 36500:
+                    return jsonify({"ok": False, "message": "Số ngày cộng thêm phải từ 1 đến 36500"}), 400
+                new_pe = base_start + timedelta(days=days_added)
+                is_pro_perp = new_pe.year >= 2100
+                package_label = f"+{days_added} ngày"
+            elif mode == "exact_date":
+                raw_date = str(data.get("exact_date") or "").strip()
+                if not raw_date:
+                    return jsonify({"ok": False, "message": "Vui lòng chọn ngày hết hạn Pro cụ thể"}), 400
+                if len(raw_date) == 10 and raw_date[4] == "-" and raw_date[7] == "-":
+                    raw_date = f"{raw_date} 23:59:59"
+                parsed = parse_vn_datetime(raw_date)
+                if parsed is None:
+                    return jsonify({"ok": False, "message": "Ngày hết hạn Pro không hợp lệ (YYYY-MM-DD hoặc YYYY-MM-DD HH:MM:SS)"}), 400
+                if parsed <= now:
+                    return jsonify({"ok": False, "message": "Ngày hết hạn Pro mới phải lớn hơn thời điểm hiện tại"}), 400
+                new_pe = parsed
+                is_pro_perp = new_pe.year >= 2100
+                ref_start = (
+                    cur_ent["pro_expires_dt"]
+                    if (cur_ent["is_pro_active"] and not cur_ent["is_pro_perpetual"] and cur_ent["pro_expires_dt"] and new_pe > cur_ent["pro_expires_dt"])
+                    else now
+                )
+                days_added = max(1, (new_pe.date() - ref_start.date()).days)
+                package_label = "Vĩnh viễn" if is_pro_perp else f"Đến {fmt_vn(new_pe)[:10]}"
+            else:
+                return jsonify({"ok": False, "message": f"Chế độ gia hạn không hợp lệ: {mode}"}), 400
+
+            new_pro_expires_str = fmt_vn(new_pe)
+            updates: dict[str, Any] = {
+                "is_pro": 1,
+                "is_pro_perpetual": 1 if is_pro_perp else 0,
+                "pro_expired": 0,
+                "pro_expired_at": None,
+                "pro_duration": package_label,
+                "pro_expires_at": new_pro_expires_str,
+                "updated_at": now_s,
+            }
+            merged = {**row, **updates}
+            new_ent = evaluate_entitlement(merged, now=now)
+            updates["pro_downgrade_at"] = new_ent["pro_downgrade_at"]
+            if merged.get("lps_sync_status") not in ("SYNCED", "DOWNGRADED"):
+                updates["lps_tier"] = "PRO"
+
+            set_sql = ", ".join(f"{k} = ?" for k in updates)
+            conn.execute(f"UPDATE licenses SET {set_sql} WHERE license_key = ?", [*updates.values(), norm])
+            final_row = {**row, **updates}
+
+            event_type = "PRO_RENEWAL" if had_pro_before else "PRO_UPGRADE"
+            tx_id = db.record_transaction(
+                license_key=norm,
+                event_type=event_type,
+                customer_name=final_row.get("customer_name") or "",
+                email=final_row.get("email"),
+                source_type=final_row.get("source_type") or "",
+                package_label=package_label,
+                days_added=days_added,
+                old_pro_expires_at=old_pro_expires_at,
+                new_pro_expires_at=new_pro_expires_str,
+                amount_vnd=amount_vnd,
+                note=note or ("Gia hạn Pro" if event_type == "PRO_RENEWAL" else "Nâng cấp lên Pro"),
+                actor=session["admin_user"],
+                created_at=now_s,
+                conn=conn,
+            )
+            tx_row = row_to_dict(conn.execute("SELECT * FROM license_transactions WHERE id = ?", (tx_id,)).fetchone())
+
+            db.log_audit(
+                actor=session["admin_user"],
+                action="ADMIN_RENEW_PRO",
+                target_key=norm,
+                ip_address=_client_ip(),
+                details={
+                    "event_type": event_type,
+                    "mode": mode,
+                    "calc_from": calc_from,
+                    "package_label": package_label,
+                    "days_added": days_added,
+                    "old_pro_expires_at": old_pro_expires_at,
+                    "new_pro_expires_at": new_pro_expires_str,
+                    "amount_vnd": amount_vnd,
+                    "note": note,
+                    "transaction_id": tx_id,
+                },
+                conn=conn,
+            )
+
+        return jsonify(
+            {
+                "ok": True,
+                "item": _serialize_license_detail(final_row, now, reg_policy=_get_reg_policy()),
+                "transaction": tx_row,
+            }
+        )
 
     @bp.route("/licenses/<key>/reset-device", methods=["POST"])
     @require_admin
@@ -960,7 +1822,25 @@ def create_admin_api_blueprint(
         updated_keys = []
         for k in ("lps_mapping", "lps_registration_policy", "direct_register_policy", "backup_policy"):
             if k in data and isinstance(data[k], dict):
-                db.set_setting(k, data[k])
+                val = data[k]
+                if k == "lps_registration_policy":
+                    cur_pol = _get_reg_policy()
+                    merged_pol = {**cur_pol, **val}
+                    raw_scope = str(val.get("target_scope") or "").strip().upper()
+                    if raw_scope:
+                        if raw_scope not in VALID_LPS_REG_SCOPES:
+                            return jsonify({"ok": False, "message": "Phạm vi không hợp lệ (OFF | SELECTED | ALL)"}), 400
+                        merged_pol["target_scope"] = raw_scope
+                        merged_pol["enabled"] = raw_scope != "OFF"
+                    elif "enabled" in val:
+                        en = bool(val["enabled"])
+                        merged_pol["enabled"] = en
+                        if not en:
+                            merged_pol["target_scope"] = "OFF"
+                        elif cur_pol.get("target_scope") == "OFF":
+                            merged_pol["target_scope"] = "ALL"
+                    val = normalize_lps_registration_policy(merged_pol)
+                db.set_setting(k, val)
                 updated_keys.append(k)
         if "lps_registration_policy" in updated_keys and account_checker is not None:
             account_checker.clear_cache()

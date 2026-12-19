@@ -21,6 +21,7 @@ from .config import (
     LPS_HARDWARE_INFO_KEYS,
     PERPETUAL_YEAR_THRESHOLD,
     TARGET_KEY_PREFIX,
+    VALID_LPS_REG_SCOPES,
     VN_TZ,
     XOR_KEY,
 )
@@ -351,15 +352,44 @@ def sanitize_lps_device_payload(payload: dict[str, Any] | None) -> dict[str, Any
     return out
 
 
+def normalize_lps_registration_policy(policy: dict[str, Any] | None) -> dict[str, Any]:
+    """Chuẩn hóa chính sách bật/tắt & phạm vi Form đăng ký LPS Center (tương thích ngược tuyệt đối)."""
+    raw = policy if isinstance(policy, dict) else {}
+    explicit_scope = str(raw.get("target_scope") or "").strip().upper()
+    if explicit_scope in VALID_LPS_REG_SCOPES:
+        scope = "OFF" if (raw.get("enabled") is False and explicit_scope != "OFF") else explicit_scope
+    elif "enabled" in raw:
+        scope = "ALL" if bool(raw["enabled"]) else "OFF"
+    else:
+        scope = str(DEFAULT_LPS_REGISTRATION_POLICY.get("target_scope", "ALL"))
+
+    out = {**DEFAULT_LPS_REGISTRATION_POLICY, **raw}
+    out["target_scope"] = scope
+    out["enabled"] = scope != "OFF"
+    return out
+
+
+def get_license_reg_rule(row: dict[str, Any]) -> str:
+    """Trả về quy tắc áp dụng Form đăng ký LPS của 1 key: 'exempt' | 'require' | 'default'."""
+    if row.get("skip_lps_registration"):
+        return "exempt"
+    if row.get("require_lps_registration"):
+        return "require"
+    return "default"
+
+
 def build_lps_registration_signal(
     row: dict[str, Any],
     policy: dict[str, Any] | None = None,
     live_check: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Tính tín hiệu điều khiển việc App LiveVocal có mở Form đăng ký tài khoản LPS Center hay không."""
-    pol = {**DEFAULT_LPS_REGISTRATION_POLICY, **(policy or {})}
-    feature_enabled = bool(pol.get("enabled", True))
+    pol = normalize_lps_registration_policy(policy)
+    scope = pol["target_scope"]
+    feature_enabled = scope != "OFF"
     key_exempt = bool(row.get("skip_lps_registration"))
+    key_required = bool(row.get("require_lps_registration")) and not key_exempt
+    rule = "exempt" if key_exempt else ("require" if key_required else "default")
     require_verified = bool(pol.get("require_verified_on_lps", True))
 
     has_email = bool(row.get("email"))
@@ -372,10 +402,20 @@ def build_lps_registration_signal(
         lps_synced
         or ((has_lps_user or has_email) and (email_verified or not require_verified))
     )
-    show_form = feature_enabled and (not key_exempt) and (not has_lps_account)
+    if not feature_enabled or key_exempt or has_lps_account:
+        show_form = False
+    elif scope == "ALL":
+        show_form = True
+    elif scope == "SELECTED":
+        show_form = key_required
+    else:
+        show_form = False
 
     return {
         "feature_enabled": feature_enabled,
+        "target_scope": scope,
+        "targeted": key_required,
+        "rule": rule,
         "show_form": show_form,
         "exempt": key_exempt,
         "prompt_mode": str(pol.get("prompt_mode") or "mandatory"),
@@ -413,6 +453,8 @@ def build_migration_signal(
     return {
         "require_email": reg["show_form"],
         "feature_enabled": reg["feature_enabled"],
+        "target_scope": reg["target_scope"],
+        "targeted": reg["targeted"],
         "prompt_mode": reg["prompt_mode"],
         "has_lps_account": reg["has_lps_account"],
         "require_lps_device": not (has_lps_hwid or has_lps_fp),

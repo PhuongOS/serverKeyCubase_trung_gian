@@ -348,6 +348,23 @@ def create_v2_blueprint(db: Database, account_checker: LpsAccountChecker | None 
             placeholders = ", ".join(["?"] * len(cols))
             conn.execute(f"INSERT INTO licenses ({', '.join(cols)}) VALUES ({placeholders})", [row_data[c] for c in cols])
 
+            db.record_transaction(
+                license_key=new_key,
+                event_type="NEW_PURCHASE",
+                customer_name=row_data.get("customer_name") or "",
+                email=email,
+                source_type="DIRECT_REGISTER",
+                package_label=row_data.get("pro_duration") if is_pro else (row_data.get("duration") or "Vĩnh viễn"),
+                days_added=0,
+                old_pro_expires_at=None,
+                new_pro_expires_at=row_data.get("pro_expires_at") if is_pro else None,
+                amount_vnd=0,
+                note="Khách đăng ký trực tiếp từ app",
+                actor="client",
+                created_at=now_s,
+                conn=conn,
+            )
+
             db.log_audit(
                 actor="client",
                 action="DIRECT_REGISTER",

@@ -8,6 +8,7 @@ from collections import defaultdict, deque
 from datetime import timedelta
 
 from flask import Flask, jsonify, request
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 from .admin_api import create_admin_api_blueprint
 from .admin_ui import create_admin_ui_blueprint
@@ -41,6 +42,8 @@ def create_app(config: ServerConfig | None = None) -> Flask:
         )
 
     app = Flask(__name__)
+    # Nhận đúng scheme HTTPS, host và IP gốc khi chạy sau reverse proxy Nginx của CapRover
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
     app.secret_key = cfg.secret_key
     app.config["MAX_CONTENT_LENGTH"] = cfg.max_content_length
     app.config["SESSION_COOKIE_HTTPONLY"] = True

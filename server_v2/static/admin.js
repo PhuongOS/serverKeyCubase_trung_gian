@@ -8,13 +8,19 @@
     lpsConnected: false,
     lpsAdminEmail: "",
     regFormEnabled: true,
+    regTargetScope: "ALL",
+    createModalMode: "legacy_key_only",
     importFile: null,
     licQuery: "",
     licFilter: "all",
     licPage: 1,
     licTotalPages: 1,
     selectedKeys: new Set(),
+    cpPreviewKeys: new Set(),
+    cpAvailable: 0,
     drawerKey: null,
+    renewItem: null,
+    lastLicMap: {},
   };
 
   const $ = (id) => document.getElementById(id);
@@ -57,7 +63,10 @@
       throw new Error(data.message || "Phiên đăng nhập đã hết hạn");
     }
     if (!resp.ok || data.ok === false) {
-      throw new Error(data.message || `Lỗi HTTP ${resp.status}`);
+      const err = new Error(data.message || `Lỗi HTTP ${resp.status}`);
+      err.status = resp.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -92,6 +101,39 @@
     }
     if (item.pro_status === "EXPIRED") return `<span class="badge badge-danger">Pro hết hạn</span>`;
     return `<span class="badge">Cơ bản</span>`;
+  }
+
+  async function copyText(text, okMsg = "Đã sao chép vào clipboard") {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(okMsg);
+    } catch (_) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+      toast(okMsg);
+    }
+  }
+
+  function regRuleControl(it) {
+    if (it.has_lps_account) {
+      return `<span class="reg-toggle-btn is-done" title="Khách đã có tài khoản LPS">Đã có LPS</span>`;
+    }
+    const rule = it.lps_reg_rule || (it.skip_lps_registration ? "exempt" : it.require_lps_registration ? "require" : "default");
+    if (rule === "exempt") {
+      return `<button type="button" class="reg-toggle-btn is-exempt" data-reg-key="${esc(it.license_key)}" data-next-rule="default" title="Bấm để bỏ miễn trừ">Miễn trừ</button>`;
+    }
+    if (rule === "require") {
+      const hint = it.will_show_lps_form ? "Đang chỉ định · Sẽ mở Form (Bấm để bỏ)" : "Đang chỉ định (Form đang TẮT — bấm để bỏ)";
+      return `<button type="button" class="reg-toggle-btn is-require" data-reg-key="${esc(it.license_key)}" data-next-rule="default" title="${esc(hint)}">✓ Chỉ định${it.will_show_lps_form ? " · Mở Form" : ""}</button>`;
+    }
+    const hint = it.will_show_lps_form ? "Theo hệ thống (ALL → Sẽ mở Form). Bấm để gắn chỉ định riêng" : "Chưa chỉ định. Bấm để yêu cầu tài khoản này bổ sung Email";
+    return `<button type="button" class="reg-toggle-btn" data-reg-key="${esc(it.license_key)}" data-next-rule="require" title="${esc(hint)}">${it.will_show_lps_form ? "Mặc định · Mở Form" : "+ Chỉ định"}</button>`;
   }
 
   function updateLpsPill(connected, email) {
@@ -203,35 +245,264 @@
   // ---------------- TAB 1: Overview ----------------
   function renderRegBanner(s) {
     const pol = s.lps_registration_policy || {};
-    const on = pol.enabled !== false;
+    const scope = pol.target_scope || (pol.enabled === false ? "OFF" : "ALL");
+    const on = scope !== "OFF";
     state.regFormEnabled = on;
+    state.regTargetScope = scope;
+
     const banner = $("lps-reg-banner");
     banner.classList.toggle("is-off", !on);
-    $("banner-reg-badge").textContent = on ? "ĐANG BẬT" : "ĐANG TẮT";
-    $("banner-reg-badge").className = `badge ${on ? "badge-teal" : "badge-amber"}`;
+
+    const scopeLabel = {
+      OFF: ["ĐANG TẮT TOÀN BỘ", "badge-amber"],
+      SELECTED: [`CHỈ ĐỊNH TỪNG TK (${s.targeted_registration ?? 0})`, "badge-blue"],
+      ALL: ["BẬT TOÀN BỘ", "badge-teal"],
+    };
+    const [bText, bCls] = scopeLabel[scope] || ["ĐANG BẬT", "badge-teal"];
+    $("banner-reg-badge").textContent = bText;
+    $("banner-reg-badge").className = `badge ${bCls}`;
     $("banner-reg-mode").textContent = pol.prompt_mode === "optional" ? "Chế độ: Tùy chọn" : "Chế độ: Bắt buộc";
-    $("banner-reg-desc").textContent = on
-      ? `Hiện có ${s.will_show_lps_form ?? 0} key sẽ nhận tín hiệu mở Form (Đã có TK LPS: ${s.has_lps_account ?? 0} · Miễn riêng: ${s.exempt_registration ?? 0} · Kiểm tra LPS trực tiếp: ${s.lps_live_checker_ready ? "Sẵn sàng" : "Chỉ SQLite"}).`
-      : `App LiveVocal sẽ KHÔNG hiển thị Form đăng ký tài khoản LPS cho tất cả người dùng (đã có TK LPS: ${s.has_lps_account ?? 0}).`;
-    const btn = $("btn-quick-toggle-reg");
-    btn.textContent = on ? "Tắt Form đăng ký LPS" : "Bật Form đăng ký LPS";
-    btn.className = `btn btn-sm ${on ? "btn-secondary" : "btn-primary"}`;
+
+    if (scope === "OFF") {
+      $("banner-reg-desc").textContent = `App LiveVocal sẽ KHÔNG hiển thị Form bổ sung Email cho bất kỳ ai (Đã có TK LPS: ${s.has_lps_account ?? 0} · Đang gắn cờ sẵn: ${s.targeted_registration ?? 0}).`;
+    } else if (scope === "SELECTED") {
+      $("banner-reg-desc").textContent = `Chỉ ${s.will_show_lps_form ?? 0} tài khoản được chỉ định (và chưa có LPS) sẽ mở Form khi vào app. Tổng đang chỉ định: ${s.targeted_registration ?? 0} · Đã có TK LPS: ${s.has_lps_account ?? 0}.`;
+    } else {
+      $("banner-reg-desc").textContent = `Áp dụng cho toàn bộ ${s.will_show_lps_form ?? 0} key chưa có tài khoản LPS (Đã có TK LPS: ${s.has_lps_account ?? 0} · Miễn trừ: ${s.exempt_registration ?? 0} · Live check LPS: ${s.lps_live_checker_ready ? "Sẵn sàng" : "Chỉ SQLite"}).`;
+    }
+
+    $("scope-switcher").querySelectorAll(".seg-btn").forEach((b) => {
+      const active = b.dataset.scope === scope;
+      b.classList.toggle("active", active);
+      b.classList.toggle("seg-off", active && scope === "OFF");
+      b.classList.toggle("seg-selected", active && scope === "SELECTED");
+    });
+    $("btn-jump-targeted").classList.toggle("hidden", scope !== "SELECTED");
   }
 
-  $("btn-quick-toggle-reg").addEventListener("click", async () => {
-    const next = !state.regFormEnabled;
-    const msg = next
-      ? "BẬT yêu cầu App LiveVocal hiện Form đăng ký tài khoản LPS cho các key chưa có tài khoản LPS?"
-      : "TẮT yêu cầu App LiveVocal hiện Form đăng ký tài khoản LPS cho toàn bộ khách hàng?";
-    if (!confirm(msg)) return;
+  $("scope-switcher").addEventListener("click", async (e) => {
+    const btn = e.target.closest(".seg-btn");
+    if (!btn) return;
+    const nextScope = btn.dataset.scope;
+    if (nextScope === state.regTargetScope) return;
+    const labels = {
+      OFF: "TẮT Form bổ sung Email cho toàn bộ khách hàng?",
+      SELECTED: "Chuyển sang chế độ CHỈ ĐỊNH TỪNG TÀI KHOẢN (chỉ các key được gắn cờ mới mở Form bổ sung Email)?",
+      ALL: "BẬT Form bổ sung Email cho TOÀN BỘ khách hàng chưa có tài khoản LPS?",
+    };
+    if (!confirm(labels[nextScope] || "Đổi phạm vi?")) return;
     try {
-      await api("/lps-registration/toggle", { method: "POST", body: { enabled: next } });
-      toast(next ? "Đã BẬT Form đăng ký tài khoản LPS trên App" : "Đã TẮT Form đăng ký tài khoản LPS trên App");
+      await api("/lps-registration/toggle", { method: "POST", body: { target_scope: nextScope } });
+      toast(`Đã chuyển phạm vi Form LPS sang: ${nextScope}`);
       await loadOverview();
     } catch (err) {
       toast(err.message, "err");
     }
   });
+
+  $("btn-jump-targeted").addEventListener("click", () => {
+    state.licFilter = "targeted_reg";
+    state.licPage = 1;
+    $("lic-filter-bar").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c.dataset.filter === "targeted_reg"));
+    switchTab("licenses");
+  });
+
+  // ---------------- TAB: Legacy Quick Key Issue (No Email) ----------------
+  const PRO_PRESET_DAYS = { "7 ngày": 7, "1 tháng": 30, "3 tháng": 90, "6 tháng": 180, "1 năm": 365 };
+
+  function addDaysYmd(days) {
+    const d = new Date();
+    d.setDate(d.getDate() + Number(days || 0));
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function diffDaysFromToday(ymd) {
+    if (!ymd) return 0;
+    const parts = ymd.split("-").map(Number);
+    if (parts.length !== 3) return 0;
+    const target = new Date(parts[0], parts[1] - 1, parts[2]);
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    return Math.round((target - today) / 86400000);
+  }
+
+  function bindKeyExpirySync(prefix) {
+    const baseSel = $(`${prefix}-duration`);
+    const baseWrap = $(`${prefix}-base-expires-wrap`);
+    const baseDate = $(`${prefix}-base-expires`);
+    const proSel = $(`${prefix}-pro-duration`);
+    const proDaysWrap = $(`${prefix}-pro-days-wrap`);
+    const proDaysInp = $(`${prefix}-pro-days`);
+    const proDate = $(`${prefix}-pro-expires`);
+    const proHint = $(`${prefix}-pro-expires-hint`);
+
+    function syncBase() {
+      const isCustom = baseSel.value === "Ngày cụ thể";
+      baseWrap.classList.toggle("hidden", !isCustom);
+      if (isCustom && !baseDate.value) baseDate.value = addDaysYmd(365);
+    }
+
+    function syncProFromSelect() {
+      const val = proSel.value;
+      proDaysWrap.classList.toggle("hidden", val !== "Tùy chỉnh");
+      if (val === "Không có") {
+        proDate.value = "";
+        proDate.disabled = true;
+        proHint.textContent = "Chưa bật gói Pro";
+      } else if (val === "Vĩnh viễn") {
+        proDate.value = "";
+        proDate.disabled = true;
+        proHint.textContent = "Pro vĩnh viễn (không hết hạn)";
+      } else if (PRO_PRESET_DAYS[val]) {
+        const d = PRO_PRESET_DAYS[val];
+        proDate.disabled = false;
+        proDate.value = addDaysYmd(d);
+        proHint.textContent = `Hết hạn dự kiến: ${proDate.value} (${d} ngày) — có thể sửa trực tiếp`;
+      } else if (val === "Tùy chỉnh") {
+        const d = Math.max(1, Number(proDaysInp.value || 30));
+        proDate.disabled = false;
+        proDate.value = addDaysYmd(d);
+        proHint.textContent = `Hết hạn dự kiến: ${proDate.value} (${d} ngày)`;
+      } else if (val === "Ngày cụ thể") {
+        proDate.disabled = false;
+        if (!proDate.value) proDate.value = addDaysYmd(30);
+        const rem = diffDaysFromToday(proDate.value);
+        proHint.textContent = rem > 0 ? `Cố định đến ${proDate.value} (còn ${rem} ngày)` : "Chọn ngày ở tương lai";
+      }
+    }
+
+    baseSel.addEventListener("change", syncBase);
+    proSel.addEventListener("change", syncProFromSelect);
+    proDaysInp.addEventListener("input", () => {
+      if (proSel.value === "Tùy chỉnh") syncProFromSelect();
+    });
+    proDate.addEventListener("change", () => {
+      if (!proDate.value) return;
+      proSel.value = "Ngày cụ thể";
+      proDaysWrap.classList.add("hidden");
+      const rem = diffDaysFromToday(proDate.value);
+      proHint.textContent = rem > 0 ? `Cố định đến ${proDate.value} (còn ${rem} ngày)` : "Ngày hết hạn phải lớn hơn hôm nay";
+    });
+
+    syncBase();
+    syncProFromSelect();
+    return { syncBase, syncProFromSelect };
+  }
+
+  const ckExpirySync = bindKeyExpirySync("ck");
+
+  function buildCustomerMessage(item) {
+    const proLine = item.is_pro
+      ? `Gói Pro: ${item.pro_duration || "Có"} ${item.pro_expires_at && !item.is_pro_perpetual ? `(hạn ${item.pro_expires_at.slice(0, 10)})` : ""}`.trim()
+      : "Gói: Bản nền Cubase PR";
+    const lines = [
+      item.customer_name ? `Xin chào ${item.customer_name},` : "Xin chào anh/chị,",
+      "Gửi anh/chị mã bản quyền LPS LiveVocal (Cubase PR):",
+      `Key: ${item.license_key}`,
+      `Bản nền: ${item.duration || "Vĩnh viễn"} · ${proLine}`,
+      "Anh/chị nhập mã này vào phần mềm để kích hoạt sử dụng nhé!",
+    ];
+    return lines.join("\n");
+  }
+
+  function renderCreatedKeysResult(items) {
+    const box = $("ck-result-box");
+    if (!items || !items.length) return;
+    if (items.length === 1) {
+      const it = items[0];
+      const msg = buildCustomerMessage(it);
+      box.innerHTML = `
+        <div class="key-result-hero">
+          <div class="small muted">Mã bản quyền Cubase PR vừa tạo (${esc(it.customer_name || "Chưa ghi tên")})</div>
+          <div class="key-result-code mono mt-1">${esc(it.license_key)}</div>
+          <div class="btn-row mt-2">
+            <span class="badge">${esc(it.duration || "Vĩnh viễn")}</span>
+            ${proBadge(it)}
+            ${it.email ? `<span class="badge badge-teal">${esc(it.email)}</span>` : '<span class="badge badge-amber">Chưa Email · Chờ kích hoạt</span>'}
+            ${it.require_lps_registration ? '<span class="badge badge-blue">Đã chỉ định bổ sung Email</span>' : ""}
+          </div>
+          <div class="btn-row mt-3">
+            <button type="button" class="btn btn-primary btn-sm" id="ck-btn-copy-key">Copy Key</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="ck-btn-copy-msg">Copy tin nhắn gửi khách</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="ck-btn-open-detail">Xem chi tiết</button>
+          </div>
+        </div>
+        <label class="field">
+          <span>Mẫu tin nhắn gửi Zalo / Messenger</span>
+          <textarea class="key-result-msg" id="ck-msg-text" readonly>${esc(msg)}</textarea>
+        </label>
+      `;
+      $("ck-btn-copy-key").addEventListener("click", () => copyText(it.license_key, `Đã copy ${it.license_key}`));
+      $("ck-btn-copy-msg").addEventListener("click", () => copyText($("ck-msg-text").value, "Đã copy tin nhắn gửi khách"));
+      $("ck-btn-open-detail").addEventListener("click", () => {
+        $("modal-create-key").classList.add("hidden");
+        openDrawer(it.license_key);
+      });
+    } else {
+      const allKeysText = items.map((x) => x.license_key).join("\n");
+      const csvRows = [
+        ["license_key", "customer_name", "duration", "pro_duration", "pro_expires_at", "require_lps_registration"].join(","),
+        ...items.map((x) =>
+          [x.license_key, x.customer_name || "", x.duration || "", x.pro_duration || "", x.pro_expires_at || "", x.require_lps_registration ? "1" : "0"]
+            .map((v) => `"${String(v).replace(/"/g, '""')}"`)
+            .join(",")
+        ),
+      ].join("\n");
+      box.innerHTML = `
+        <div class="btn-row mb-2" style="justify-content:space-between">
+          <strong>Đã tạo thành công ${items.length} key mới</strong>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary btn-sm" id="ck-btn-copy-all">Copy tất cả (${items.length})</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="ck-btn-dl-csv">Tải CSV</button>
+          </div>
+        </div>
+        <div class="key-batch-list mono">
+          ${items.map((x, i) => `<div>${i + 1}. <strong>${esc(x.license_key)}</strong> ${x.customer_name ? `<span class="muted">(${esc(x.customer_name)})</span>` : ""}</div>`).join("")}
+        </div>
+      `;
+      $("ck-btn-copy-all").addEventListener("click", () => copyText(allKeysText, `Đã copy ${items.length} key`));
+      $("ck-btn-dl-csv").addEventListener("click", () => {
+        const blob = new Blob(["\uFEFF" + csvRows], { type: "text/csv;charset=utf-8;" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `cbpr_keys_${Date.now()}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+      });
+    }
+    $("create-key-form").classList.add("hidden");
+    $("ck-result-view").classList.remove("hidden");
+  }
+
+  function showCreateKeyFormView() {
+    $("ck-result-view").classList.add("hidden");
+    $("create-key-form").classList.remove("hidden");
+    $("create-key-form").reset();
+    ckExpirySync.syncBase();
+    ckExpirySync.syncProFromSelect();
+  }
+
+  function bindRegToggleButtons(containerSel, reloadFn) {
+    document.querySelectorAll(`${containerSel} .reg-toggle-btn[data-reg-key]`).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const key = btn.dataset.regKey;
+        const nextRule = btn.dataset.nextRule;
+        try {
+          btn.disabled = true;
+          await api(`/licenses/${encodeURIComponent(key)}`, { method: "PATCH", body: { lps_reg_rule: nextRule } });
+          toast(nextRule === "require" ? `Đã chỉ định ${key} bổ sung Email` : `Đã bỏ chỉ định / đặt mặc định cho ${key}`);
+          await reloadFn();
+        } catch (err) {
+          toast(err.message, "err");
+          btn.disabled = false;
+        }
+      });
+    });
+  }
 
   async function loadOverview() {
     const s = await api("/stats");
@@ -281,6 +552,96 @@
         <div class="kv-k">Lần Import gần nhất</div><div class="kv-v mono">${s.last_import ? `${esc(s.last_import.filename)} (+${s.last_import.inserted_count} key, ${esc(s.last_import.created_at)})` : "Chưa import"}</div>
       </div>
     `;
+    const expBadge = $("exp-email-count-badge");
+    if (expBadge) expBadge.textContent = `${s.has_email ?? 0} tài khoản có Email`;
+    await loadMonthlyStats();
+  }
+
+  async function loadMonthlyStats() {
+    const yearSel = $("monthly-year-select");
+    const srcSel = $("monthly-source-select");
+    const evSel = $("monthly-event-select");
+    const curYear = yearSel.value || "ALL";
+    const curSrc = srcSel.value || "ALL";
+    const curEv = (evSel && evSel.value) || "ALL";
+    const r = await api(`/stats/monthly?year=${encodeURIComponent(curYear)}&source=${encodeURIComponent(curSrc)}&event_type=${encodeURIComponent(curEv)}`);
+
+    // Cập nhật danh sách năm nếu thay đổi
+    const years = r.available_years || [];
+    const existingVals = Array.from(yearSel.options).map((o) => o.value);
+    const desiredVals = ["ALL", ...years];
+    if (JSON.stringify(existingVals) !== JSON.stringify(desiredVals)) {
+      yearSel.innerHTML = `<option value="ALL">Tất cả các năm</option>` + years.map((y) => `<option value="${esc(y)}">Năm ${esc(y)}</option>`).join("");
+      yearSel.value = desiredVals.includes(curYear) ? curYear : "ALL";
+    }
+
+    const months = r.months || [];
+    const totals = r.totals || {};
+    $("monthly-summary-sub").innerHTML = `Mua mới: <strong>${totals.total || 0}</strong> key · Gia hạn / Nâng cấp Pro: <strong>${totals.renew_total || 0}</strong> lượt (+${totals.renewed_days || 0} ngày) · Tổng GD: <strong>${totals.total_transactions || 0}</strong> trong <strong>${months.length}</strong> tháng · Xuất 1 file Excel 5 sheet`;
+
+    const top12 = months.slice(0, 12);
+    const maxVal = Math.max(1, ...top12.map((m) => m.total_transactions || m.total));
+    $("monthly-bars").innerHTML = top12.length
+      ? top12
+          .map(
+            (m) => {
+              const barVal = m.total_transactions || m.total;
+              const rn = m.renew_total || 0;
+              return `
+        <div class="mbar-row">
+          <span class="mono"><strong>${esc(m.month)}</strong></span>
+          <div class="mbar-track"><div class="mbar-fill" style="width:${Math.round((barVal / maxVal) * 100)}%"></div></div>
+          <span class="mono small" style="text-align:right"><strong>${m.total}</strong> mới${rn ? ` · <strong>+${rn}</strong> gia hạn Pro` : ""}</span>
+        </div>`;
+            }
+          )
+          .join("")
+      : `<div class="muted small">Chưa có dữ liệu giao dịch nào theo bộ lọc này.</div>`;
+
+    $("monthly-table-body").innerHTML = months.length
+      ? months
+          .map(
+            (m) => `
+        <tr>
+          <td class="mono"><strong>${esc(m.month)}</strong></td>
+          <td class="num mono"><strong>${m.total}</strong></td>
+          <td class="num mono">${m.legacy_issued}</td>
+          <td class="num mono">${m.admin_created}</td>
+          <td class="num mono">${m.direct_register}</td>
+          <td class="num mono">${m.legacy_import}</td>
+          <td class="num mono"><strong>${m.renew_total || 0}</strong></td>
+          <td class="num mono">${m.total_transactions || m.total}</td>
+          <td class="num mono">${m.with_pro}</td>
+          <td class="num mono">${m.activated}</td>
+          <td class="num mono">${m.has_email}</td>
+          <td>
+            <a class="btn btn-secondary btn-xs" href="/admin/api/reports/monthly-keys.xlsx?month=${encodeURIComponent(m.month)}&source=${encodeURIComponent(curSrc)}&event_type=${encodeURIComponent(curEv)}">Excel 5 sheet</a>
+          </td>
+        </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="12" class="muted" style="text-align:center;padding:20px">Không có dữ liệu theo bộ lọc đã chọn.</td></tr>`;
+  }
+
+  $("monthly-year-select").addEventListener("change", () => loadMonthlyStats().catch((e) => toast(e.message, "err")));
+  $("monthly-source-select").addEventListener("change", () => loadMonthlyStats().catch((e) => toast(e.message, "err")));
+  if ($("monthly-event-select")) {
+    $("monthly-event-select").addEventListener("change", () => loadMonthlyStats().catch((e) => toast(e.message, "err")));
+  }
+
+  function triggerUnifiedExcelExport(opts = {}) {
+    const y = opts.year ?? ($("monthly-year-select")?.value || "ALL");
+    const s = opts.source ?? ($("monthly-source-select")?.value || "ALL");
+    const ev = opts.event_type ?? ($("monthly-event-select")?.value || "ALL");
+    const qs = new URLSearchParams({ year: y, source: s, event_type: ev });
+    if (opts.month) qs.set("month", opts.month);
+    window.location.href = `/admin/api/reports/monthly-keys.xlsx?${qs}`;
+    toast("Đang tạo & tải file Excel tổng hợp (5 sheet)...");
+  }
+
+  $("btn-export-monthly-xlsx").addEventListener("click", () => triggerUnifiedExcelExport());
+  if ($("btn-lic-export-all")) {
+    $("btn-lic-export-all").addEventListener("click", () => triggerUnifiedExcelExport({ year: "ALL", source: "ALL", event_type: "ALL" }));
   }
 
   // ---------------- TAB 2: Import JSON ----------------
@@ -383,6 +744,189 @@
   }
 
   // ---------------- TAB 3: Licenses ----------------
+  function renderCpPoolStats(ps) {
+    if (!ps) return;
+    state.cpAvailable = ps.available_without_email ?? 0;
+    const scope = ps.current_target_scope || state.regTargetScope || "ALL";
+    $("cp-pool-summary").innerHTML =
+      `Chưa có Email: <strong>${ps.total_without_email ?? 0}</strong> · ` +
+      `Đã bật chỉ định: <strong>${ps.already_targeted_without_email ?? 0}</strong> · ` +
+      `Còn lại chưa bật: <strong style="color:var(--accent)">${ps.available_without_email ?? 0}</strong> · ` +
+      `Phạm vi hiện tại: <span class="badge ${scope === "SELECTED" ? "badge-blue" : scope === "ALL" ? "badge-teal" : "badge-amber"}">${esc(scope)}</span>`;
+  }
+
+  async function refreshCountPickerPool() {
+    try {
+      const s = await api("/stats");
+      renderCpPoolStats({
+        total_without_email: (s.missing_email_targeted || 0) + (s.missing_email_available || 0),
+        already_targeted_without_email: s.missing_email_targeted || 0,
+        available_without_email: s.missing_email_available || 0,
+        current_target_scope: s.target_scope || "ALL",
+      });
+    } catch (err) {
+      $("cp-pool-summary").textContent = err.message;
+    }
+  }
+
+  function updateCpApplyBtn() {
+    const n = state.cpPreviewKeys.size;
+    $("cp-apply-count").textContent = String(n);
+    $("btn-cp-apply").disabled = n === 0;
+  }
+
+  $("btn-toggle-count-picker").addEventListener("click", () => {
+    const panel = $("count-picker-panel");
+    const willOpen = panel.classList.contains("hidden");
+    panel.classList.toggle("hidden", !willOpen);
+    if (willOpen) refreshCountPickerPool();
+  });
+
+  $("btn-close-count-picker").addEventListener("click", () => {
+    $("count-picker-panel").classList.add("hidden");
+  });
+
+  document.querySelectorAll(".cp-preset").forEach((b) => {
+    b.addEventListener("click", () => {
+      $("cp-count").value = b.dataset.n;
+    });
+  });
+
+  $("btn-cp-all-rem").addEventListener("click", () => {
+    $("cp-count").value = String(Math.max(1, Math.min(1000, state.cpAvailable || 1)));
+  });
+
+  $("btn-cp-preview").addEventListener("click", async () => {
+    const n = Math.max(1, Math.min(1000, Number($("cp-count").value || 0)));
+    $("cp-count").value = String(n);
+    const btn = $("btn-cp-preview");
+    try {
+      btn.disabled = true;
+      const r = await api("/licenses/bulk-lps-registration", {
+        method: "POST",
+        body: {
+          rule: "require",
+          dry_run: true,
+          filter: {
+            only_without_email: true,
+            only_not_targeted: $("cp-only-not-targeted").checked,
+            only_activated: $("cp-only-activated").checked,
+            only_pro: $("cp-only-pro").checked,
+            source_type: $("cp-source").value,
+            order_by: $("cp-order").value,
+            limit: n,
+          },
+        },
+      });
+      renderCpPoolStats(r.pool_stats);
+      state.cpPreviewKeys = new Set(r.keys || []);
+      updateCpApplyBtn();
+
+      const box = $("cp-preview-box");
+      if (!r.matched_count) {
+        box.innerHTML = `<div class="alert" style="background:var(--bg);border:1px solid var(--border)">Không còn tài khoản chưa có Email nào khớp điều kiện lọc này.</div>`;
+        box.classList.remove("hidden");
+        toast("Không có tài khoản nào khớp điều kiện", "err");
+        return;
+      }
+
+      const rows = r.sample || [];
+      const overflowNote = r.matched_count > rows.length
+        ? `<div class="small muted mt-1">Đang hiển thị ${rows.length}/${r.matched_count} dòng đầu — bấm Áp dụng sẽ bật cho toàn bộ <strong>${state.cpPreviewKeys.size}</strong> tài khoản đã chọn.</div>`
+        : "";
+
+      box.innerHTML = `
+        <div class="small mb-2">Tìm thấy <strong>${r.matched_count}</strong> tài khoản chưa có Email (yêu cầu N = <strong>${n}</strong>). Bạn có thể bỏ tick riêng tài khoản không muốn bật:</div>
+        <div class="cp-preview-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:34px"><input type="checkbox" id="cp-check-all" checked /></th>
+                <th>Key</th>
+                <th>Khách hàng</th>
+                <th>Gói Pro</th>
+                <th>Kích hoạt</th>
+                <th>Hoạt động cuối</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows
+                .map(
+                  (x) => `
+                <tr>
+                  <td><input type="checkbox" class="cp-row-check" value="${esc(x.license_key)}" checked /></td>
+                  <td class="mono small"><strong>${esc(x.license_key)}</strong></td>
+                  <td class="small">${esc(x.customer_name || "—")}</td>
+                  <td>${proBadge(x)}</td>
+                  <td>${x.activated ? '<span class="badge badge-teal">Đã KH</span>' : '<span class="badge badge-amber">Chưa KH</span>'}</td>
+                  <td class="mono small muted">${esc((x.last_seen_at || x.created_at || "—").slice(0, 16))}</td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+        ${overflowNote}
+      `;
+      box.classList.remove("hidden");
+
+      const checkAll = $("cp-check-all");
+      if (checkAll) {
+        checkAll.addEventListener("change", () => {
+          const on = checkAll.checked;
+          if (on) state.cpPreviewKeys = new Set(r.keys || []);
+          else state.cpPreviewKeys.clear();
+          box.querySelectorAll(".cp-row-check").forEach((cb) => { cb.checked = on; });
+          updateCpApplyBtn();
+        });
+      }
+      box.querySelectorAll(".cp-row-check").forEach((cb) => {
+        cb.addEventListener("change", () => {
+          if (cb.checked) state.cpPreviewKeys.add(cb.value);
+          else state.cpPreviewKeys.delete(cb.value);
+          updateCpApplyBtn();
+        });
+      });
+      toast(`Đã lọc ra ${r.matched_count} tài khoản chưa có Email`);
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("btn-cp-apply").addEventListener("click", async () => {
+    const keys = Array.from(state.cpPreviewKeys);
+    if (!keys.length) return;
+    const autoSel = $("cp-auto-selected").checked;
+    const msg = autoSel
+      ? `Bật chỉ định bổ sung Email cho ${keys.length} tài khoản đã chọn (và tự chuyển phạm vi sang SELECTED nếu cần)?`
+      : `Bật chỉ định bổ sung Email cho ${keys.length} tài khoản đã chọn?`;
+    if (!confirm(msg)) return;
+    const btn = $("btn-cp-apply");
+    try {
+      btn.disabled = true;
+      const r = await api("/licenses/bulk-lps-registration", {
+        method: "POST",
+        body: {
+          keys,
+          rule: "require",
+          dry_run: false,
+          auto_switch_to_selected: autoSel,
+        },
+      });
+      renderCpPoolStats(r.pool_stats);
+      state.cpPreviewKeys.clear();
+      updateCpApplyBtn();
+      $("cp-preview-box").innerHTML = `<div class="alert" style="background:#f0fdfa;border:1px solid #99f6e4;color:#0f766e">Đã bật chỉ định bổ sung Email thành công cho <strong>${r.updated_count}</strong> tài khoản${r.auto_switched_to_selected ? " · Đã tự động chuyển phạm vi sang <strong>SELECTED</strong>" : ""}. Còn lại <strong>${r.pool_stats?.available_without_email ?? 0}</strong> tài khoản chưa bật.</div>`;
+      toast(`Đã bật chỉ định cho ${r.updated_count} tài khoản${r.auto_switched_to_selected ? " (Phạm vi → SELECTED)" : ""}`);
+      await loadLicenses();
+    } catch (err) {
+      toast(err.message, "err");
+      updateCpApplyBtn();
+    }
+  });
+
   let searchTimer = null;
   $("lic-search").addEventListener("input", () => {
     clearTimeout(searchTimer);
@@ -411,8 +955,29 @@
 
   function updateSelectedUi() {
     $("selected-count").textContent = state.selectedKeys.size;
-    $("btn-sync-selected").classList.toggle("hidden", state.selectedKeys.size === 0);
+    $("bulk-action-bar").classList.toggle("hidden", state.selectedKeys.size === 0);
   }
+
+  async function applyBulkRuleToSelected(rule, label) {
+    const keys = Array.from(state.selectedKeys);
+    if (!keys.length) return;
+    try {
+      const r = await api("/licenses/bulk-lps-registration", {
+        method: "POST",
+        body: { keys, rule, dry_run: false },
+      });
+      toast(`Đã ${label} cho ${r.updated_count} tài khoản`);
+      state.selectedKeys.clear();
+      updateSelectedUi();
+      await loadLicenses();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  $("btn-bulk-require").addEventListener("click", () => applyBulkRuleToSelected("require", "chỉ định bổ sung Email"));
+  $("btn-bulk-default").addEventListener("click", () => applyBulkRuleToSelected("default", "bỏ chỉ định"));
+  $("btn-bulk-exempt").addEventListener("click", () => applyBulkRuleToSelected("exempt", "miễn trừ mở Form"));
 
   $("lic-check-all").addEventListener("change", (e) => {
     const checked = e.target.checked;
@@ -431,6 +996,67 @@
     await runLpsSync(keys, true);
   });
 
+  async function deleteSingleKey(key, customerName = "") {
+    const who = customerName ? ` (${customerName})` : "";
+    if (!confirm(`Xóa vĩnh viễn key ${key}${who} khỏi hệ thống?\nLịch sử giao dịch & Audit Log vẫn được giữ để đối chiếu báo cáo.`)) return false;
+    try {
+      await api(`/licenses/${encodeURIComponent(key)}`, { method: "DELETE" });
+      toast(`Đã xóa key ${key}`);
+      state.selectedKeys.delete(key);
+      updateSelectedUi();
+      if (state.drawerKey === key) closeDrawer();
+      if (state.activeTab === "licenses") await loadLicenses();
+      if (state.activeTab === "overview") await loadOverview();
+      return true;
+    } catch (err) {
+      if (err.status === 409 && err.data && err.data.requires_force) {
+        if (!confirm(`CẢNH BÁO: ${err.message}\n\nBạn có chắc chắn muốn XÓA BẮT BUỘC key ${key} khỏi server cục bộ không?`)) {
+          return false;
+        }
+        try {
+          await api(`/licenses/${encodeURIComponent(key)}?force=1`, { method: "DELETE" });
+          toast(`Đã xóa bắt buộc key ${key}`);
+          state.selectedKeys.delete(key);
+          updateSelectedUi();
+          if (state.drawerKey === key) closeDrawer();
+          if (state.activeTab === "licenses") await loadLicenses();
+          if (state.activeTab === "overview") await loadOverview();
+          return true;
+        } catch (err2) {
+          toast(err2.message, "err");
+          return false;
+        }
+      }
+      toast(err.message, "err");
+      return false;
+    }
+  }
+
+  if ($("btn-bulk-delete")) {
+    $("btn-bulk-delete").addEventListener("click", async () => {
+      const keys = Array.from(state.selectedKeys);
+      if (!keys.length) return;
+      if (!confirm(`Xóa ${keys.length} key đã chọn khỏi hệ thống?\n(Các key đã đồng bộ LPS sẽ được hỏi xác nhận riêng trước khi xóa.)`)) return;
+      try {
+        const res = await api("/licenses/bulk-delete", { method: "POST", body: { keys, force: false } });
+        let totalDeleted = res.deleted_count || 0;
+        if ((res.skipped_synced || []).length > 0) {
+          const syncedList = res.skipped_synced;
+          if (confirm(`Có ${syncedList.length} key đã đồng bộ lên LPS Center nên tạm bỏ qua (${syncedList.slice(0, 5).join(", ")}${syncedList.length > 5 ? "..." : ""}).\n\nBạn có muốn XÓA BẮT BUỘC luôn ${syncedList.length} key này khỏi server cục bộ không?`)) {
+            const res2 = await api("/licenses/bulk-delete", { method: "POST", body: { keys: syncedList, force: true } });
+            totalDeleted += res2.deleted_count || 0;
+          }
+        }
+        toast(`Đã xóa ${totalDeleted} key`);
+        state.selectedKeys.clear();
+        updateSelectedUi();
+        await loadLicenses();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  }
+
   async function loadLicenses() {
     const params = new URLSearchParams({
       q: state.licQuery,
@@ -445,7 +1071,15 @@
     $("btn-next-page").disabled = r.page >= r.pages;
     $("lic-check-all").checked = false;
 
-    const srcLabel = { LEGACY_IMPORT: "Import", DIRECT_REGISTER: "Đăng ký mới", ADMIN_CREATED: "Admin tạo" };
+    const srcLabel = {
+      LEGACY_IMPORT: "Import",
+      LEGACY_ISSUED: "Cấp dạng cũ",
+      DIRECT_REGISTER: "Đăng ký mới",
+      ADMIN_CREATED: "Admin tạo",
+    };
+
+    state.lastLicMap = {};
+    r.items.forEach((it) => { state.lastLicMap[it.license_key] = it; });
 
     $("lic-table-body").innerHTML = r.items.length
       ? r.items
@@ -461,7 +1095,9 @@
               ? `<span class="small">Vĩnh viễn</span>`
               : it.base_expired
               ? `<span class="badge badge-danger">Hết hạn</span>`
-              : `<span class="mono small">${esc((it.expires_at || "").slice(0, 10))}</span>`;
+              : it.expires_at
+              ? `<span class="mono small">${esc((it.expires_at || "").slice(0, 10))}</span>`
+              : `<span class="small muted">${esc(it.duration || "Khi kích hoạt")}</span>`;
             const checked = state.selectedKeys.has(it.license_key) ? "checked" : "";
             return `
           <tr class="clickable" data-key="${esc(it.license_key)}">
@@ -477,12 +1113,35 @@
             <td>${baseText}</td>
             <td>${proBadge(it)}</td>
             <td>${devBadge}</td>
+            <td onclick="event.stopPropagation()">${regRuleControl(it)}</td>
             <td>${syncBadge(it.lps_sync_status)}</td>
             <td class="mono small muted">${esc((it.last_seen_at || it.updated_at || "").slice(0, 16))}</td>
+            <td onclick="event.stopPropagation()">
+              <div class="btn-row" style="gap:4px;flex-wrap:nowrap">
+                <button type="button" class="btn btn-secondary btn-xs btn-row-edit" data-key="${esc(it.license_key)}" title="Sửa chi tiết">Sửa</button>
+                <button type="button" class="btn btn-primary btn-xs btn-row-renew" data-key="${esc(it.license_key)}" title="Gia hạn gói Pro">Gia hạn</button>
+                <button type="button" class="btn btn-danger btn-xs btn-row-delete" data-key="${esc(it.license_key)}" data-name="${esc(it.customer_name || "")}" title="Xóa key">Xóa</button>
+              </div>
+            </td>
           </tr>`;
           })
           .join("")
-      : `<tr><td colspan="8" class="muted" style="text-align:center;padding:28px">Không tìm thấy bản ghi phù hợp.</td></tr>`;
+      : `<tr><td colspan="10" class="muted" style="text-align:center;padding:28px">Không tìm thấy bản ghi phù hợp.</td></tr>`;
+
+    bindRegToggleButtons("#lic-table-body", loadLicenses);
+
+    document.querySelectorAll("#lic-table-body .btn-row-edit").forEach((b) => {
+      b.addEventListener("click", () => openDrawer(b.dataset.key));
+    });
+    document.querySelectorAll("#lic-table-body .btn-row-renew").forEach((b) => {
+      b.addEventListener("click", () => {
+        const it = state.lastLicMap[b.dataset.key];
+        if (it) openRenewModal(it);
+      });
+    });
+    document.querySelectorAll("#lic-table-body .btn-row-delete").forEach((b) => {
+      b.addEventListener("click", () => deleteSingleKey(b.dataset.key, b.dataset.name));
+    });
 
     document.querySelectorAll(".lic-row-check").forEach((cb) => {
       cb.addEventListener("change", () => {
@@ -532,6 +1191,28 @@
             .join("")
         : `<div class="muted small">Chưa có nhật ký.</div>`;
 
+      const txBadge = (ev) => {
+        if (ev === "PRO_RENEWAL") return '<span class="badge badge-amber">Gia hạn Pro</span>';
+        if (ev === "PRO_UPGRADE") return '<span class="badge badge-blue">Nâng cấp Pro</span>';
+        return '<span class="badge badge-teal">Mua mới</span>';
+      };
+      const txsHtml = (r.transactions || []).length
+        ? r.transactions
+            .slice(0, 20)
+            .map((tx) => {
+              const expChange = tx.old_pro_expires_at || tx.new_pro_expires_at
+                ? `<div class="mono small muted">${esc((tx.old_pro_expires_at || "—").slice(0, 10))} → ${esc((tx.new_pro_expires_at || "—").slice(0, 10))}${tx.days_added ? ` (+${tx.days_added}d)` : ""}</div>`
+                : "";
+              const amtTxt = tx.amount_vnd ? ` · <strong>${Number(tx.amount_vnd).toLocaleString("vi-VN")}₫</strong>` : "";
+              return `<div class="small" style="padding:6px 0;border-bottom:1px solid var(--border)">
+                <div><span class="mono muted">${esc(tx.created_at)}</span> ${txBadge(tx.event_type)} <strong>${esc(tx.package_label || "")}</strong>${amtTxt}</div>
+                ${expChange}
+                ${tx.note ? `<div class="muted small">${esc(tx.note)} (${esc(tx.actor || "admin")})</div>` : ""}
+              </div>`;
+            })
+            .join("")
+        : `<div class="muted small">Chưa có lịch sử giao dịch.</div>`;
+
       $("drawer-body").innerHTML = `
         <div class="detail-section">
           <div class="btn-row" style="justify-content:space-between">
@@ -539,10 +1220,11 @@
               ${proBadge(it)}
               ${syncBadge(it.lps_sync_status)}
               ${it.has_lps_account ? '<span class="badge badge-teal">Đã có TK LPS</span>' : '<span class="badge badge-amber">Chưa có TK LPS</span>'}
-              ${it.skip_lps_registration ? '<span class="badge">Miễn Form LPS</span>' : ""}
+              ${it.will_show_lps_form ? '<span class="badge badge-blue">Sẽ mở Form LPS</span>' : '<span class="badge">Không mở Form</span>'}
               ${it.revoked ? '<span class="badge badge-danger">ĐÃ THU HỒI</span>' : ""}
             </div>
             <div class="btn-row">
+              <button class="btn btn-primary btn-sm" id="dr-btn-renew-pro">⚡ Gia hạn Pro</button>
               ${it.email ? '<button class="btn btn-secondary btn-sm" id="dr-btn-check-lps">Kiểm tra TK LPS</button>' : ""}
               <button class="btn btn-secondary btn-sm" id="dr-btn-sync-dry">Thử đồng bộ LPS</button>
               <button class="btn btn-primary btn-sm" id="dr-btn-sync-real">Đồng bộ LPS</button>
@@ -582,18 +1264,31 @@
               </select>
             </label>
           </div>
+          <label class="field">
+            <span>Quy tắc yêu cầu bổ sung Email / Form LPS cho tài khoản này (Phạm vi hệ thống: <strong>${esc(it.target_scope || "ALL")}</strong>)</span>
+            <select id="dr-reg-rule">
+              <option value="default" ${it.lps_reg_rule === "default" ? "selected" : ""}>Mặc định (Đi theo phạm vi hệ thống)</option>
+              <option value="require" ${it.lps_reg_rule === "require" ? "selected" : ""}>Chỉ định BẮT BUỘC bổ sung Email (Mở Form ở chế độ SELECTED &amp; ALL)</option>
+              <option value="exempt" ${it.lps_reg_rule === "exempt" ? "selected" : ""}>Miễn trừ (Không bao giờ mở Form LPS)</option>
+            </select>
+          </label>
           <div class="btn-row">
             <label class="checkbox-inline"><input type="checkbox" id="dr-is-pro" ${it.is_pro ? "checked" : ""} /> Bật Pro</label>
             <label class="checkbox-inline"><input type="checkbox" id="dr-pro-perp" ${it.is_pro_perpetual ? "checked" : ""} /> Pro vĩnh viễn</label>
-            <label class="checkbox-inline"><input type="checkbox" id="dr-skip-reg" ${it.skip_lps_registration ? "checked" : ""} /> Miễn Form đăng ký LPS</label>
             <label class="checkbox-inline"><input type="checkbox" id="dr-revoked" ${it.revoked ? "checked" : ""} /> Thu hồi key</label>
           </div>
           <label class="field"><span>Ghi chú</span><input type="text" id="dr-notes" value="${esc(it.notes || "")}" /></label>
           <div class="btn-row">
             <button type="submit" class="btn btn-primary btn-sm">Lưu thay đổi</button>
-            <button type="button" class="btn btn-danger btn-sm" id="dr-btn-reset-dev">Reset thiết bị (cho đổi máy)</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="dr-btn-reset-dev">Reset thiết bị (cho đổi máy)</button>
+            <button type="button" class="btn btn-danger btn-sm" id="dr-btn-delete-key">Xóa key này</button>
           </div>
         </form>
+
+        <div class="detail-section">
+          <h3>Lịch sử Mua mới &amp; Gia hạn Pro</h3>
+          ${txsHtml}
+        </div>
 
         <div class="detail-section">
           <h3>Định danh máy chuẩn LPS Center &amp; Máy cũ</h3>
@@ -663,7 +1358,7 @@
           pro_add_days: Number($("dr-pro-add").value || 0),
           is_pro: $("dr-is-pro").checked,
           is_pro_perpetual: $("dr-pro-perp").checked,
-          skip_lps_registration: $("dr-skip-reg").checked,
+          lps_reg_rule: $("dr-reg-rule").value,
           revoked: $("dr-revoked").checked,
           lps_sync_status: $("dr-sync-status").value,
           notes: $("dr-notes").value.trim(),
@@ -692,6 +1387,9 @@
         }
       });
 
+      $("dr-btn-renew-pro").addEventListener("click", () => openRenewModal(it));
+      $("dr-btn-delete-key").addEventListener("click", () => deleteSingleKey(key, it.customer_name || ""));
+
       $("dr-btn-sync-dry").addEventListener("click", async () => {
         closeDrawer();
         switchTab("lps");
@@ -712,32 +1410,187 @@
   document.querySelectorAll("[data-close-modal]").forEach((btn) => {
     btn.addEventListener("click", () => $(btn.dataset.closeModal).classList.add("hidden"));
   });
-  $("btn-open-create-key").addEventListener("click", () => $("modal-create-key").classList.remove("hidden"));
+  $("btn-open-create-key").addEventListener("click", () => {
+    showCreateKeyFormView();
+    $("modal-create-key").classList.remove("hidden");
+  });
+  $("btn-ck-create-another").addEventListener("click", () => showCreateKeyFormView());
   $("btn-open-chg-pwd").addEventListener("click", () => $("modal-chg-pwd").classList.remove("hidden"));
+
+  // ---------------- Renew Pro Modal ----------------
+  const RP_PRESET_DAYS = {
+    "7 ngày": 7,
+    "1 tháng": 30,
+    "3 tháng": 90,
+    "6 tháng": 180,
+    "1 năm": 365,
+  };
+
+  function fmtDateYmd(d) {
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function updateRenewModalUi() {
+    const mode = $("rp-mode").value;
+    $("rp-preset-wrap").classList.toggle("hidden", mode !== "preset");
+    $("rp-days-wrap").classList.toggle("hidden", mode !== "add_days");
+    $("rp-date-wrap").classList.toggle("hidden", mode !== "exact_date");
+
+    const curPreset = $("rp-preset").value;
+    document.querySelectorAll("#rp-preset-btns .rp-preset-btn").forEach((b) => {
+      const active = mode === "preset" && b.dataset.preset === curPreset;
+      b.classList.toggle("btn-primary", active);
+      b.classList.toggle("btn-secondary", !active);
+    });
+
+    const it = state.renewItem;
+    if (!it) return;
+    const now = new Date();
+    const calcFrom = $("rp-calc-from").value;
+    let baseDt = new Date(now.getTime());
+    let baseNote = "tính từ hôm nay";
+    if (calcFrom === "auto" && it.is_pro_active && !it.is_pro_perpetual && it.pro_expires_at) {
+      const parsed = new Date(String(it.pro_expires_at).replace(" ", "T"));
+      if (!isNaN(parsed.getTime()) && parsed > now) {
+        baseDt = parsed;
+        baseNote = `cộng dồn từ hạn cũ ${String(it.pro_expires_at).slice(0, 10)}`;
+      }
+    }
+
+    let previewHtml = "";
+    if (mode === "preset") {
+      if (curPreset === "Vĩnh viễn") {
+        previewHtml = `Dự kiến sau gia hạn: <strong>Pro Vĩnh viễn</strong> (không hết hạn).`;
+      } else {
+        const dAdd = RP_PRESET_DAYS[curPreset] || 30;
+        const target = new Date(baseDt.getTime() + dAdd * 86400000);
+        const remDays = Math.max(1, Math.round((target.getTime() - now.getTime()) / 86400000));
+        previewHtml = `Dự kiến hạn Pro mới: <strong class="mono">${fmtDateYmd(target)}</strong> (cộng <strong>+${dAdd} ngày</strong>, ${baseNote} · tổng còn khoảng <strong>${remDays} ngày</strong>).`;
+      }
+    } else if (mode === "add_days") {
+      const dAdd = Math.max(1, Number($("rp-days").value || 0));
+      const target = new Date(baseDt.getTime() + dAdd * 86400000);
+      const remDays = Math.max(1, Math.round((target.getTime() - now.getTime()) / 86400000));
+      previewHtml = `Dự kiến hạn Pro mới: <strong class="mono">${fmtDateYmd(target)}</strong> (cộng <strong>+${dAdd} ngày</strong>, ${baseNote} · tổng còn khoảng <strong>${remDays} ngày</strong>).`;
+    } else if (mode === "exact_date") {
+      const raw = $("rp-exact-date").value;
+      if (!raw) {
+        previewHtml = `Vui lòng chọn ngày hết hạn Pro mới.`;
+      } else {
+        const target = new Date(`${raw}T23:59:59`);
+        const remDays = Math.round((target.getTime() - now.getTime()) / 86400000);
+        previewHtml = remDays > 0
+          ? `Dự kiến hạn Pro mới: <strong class="mono">${raw} 23:59:59</strong> (tổng còn khoảng <strong>${remDays} ngày</strong>).`
+          : `<span style="color:#b91c1c">Ngày chọn phải lớn hơn hôm nay!</span>`;
+      }
+    }
+    $("rp-preview").innerHTML = previewHtml;
+  }
+
+  function openRenewModal(it) {
+    state.renewItem = it;
+    const curExp = it.is_pro_perpetual
+      ? "Pro Vĩnh viễn"
+      : it.pro_expires_at
+      ? `${it.pro_expires_at} (${it.is_pro_active ? `còn ${it.pro_days_remaining} ngày` : "đã hết hạn"})`
+      : "Chưa có gói Pro";
+    $("rp-current-info").innerHTML = `
+      <div><strong>${esc(it.license_key)}</strong> · ${esc(it.customer_name || "Chưa có tên")} ${it.email ? `(${esc(it.email)})` : ""}</div>
+      <div class="small mt-1">Trạng thái Pro hiện tại: <strong>${esc(curExp)}</strong></div>
+    `;
+    $("rp-mode").value = "preset";
+    $("rp-preset").value = "1 năm";
+    $("rp-calc-from").value = "auto";
+    $("rp-days").value = "30";
+    $("rp-amount").value = "0";
+    $("rp-note").value = "";
+    const defDate = new Date(Date.now() + 365 * 86400000);
+    $("rp-exact-date").value = fmtDateYmd(defDate);
+    updateRenewModalUi();
+    $("modal-renew-pro").classList.remove("hidden");
+  }
+
+  document.querySelectorAll("#rp-preset-btns .rp-preset-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      $("rp-mode").value = "preset";
+      $("rp-preset").value = b.dataset.preset;
+      updateRenewModalUi();
+    });
+  });
+  ["rp-mode", "rp-preset", "rp-calc-from", "rp-days", "rp-exact-date"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", updateRenewModalUi);
+    if (el && (id === "rp-days" || id === "rp-exact-date")) el.addEventListener("input", updateRenewModalUi);
+  });
+
+  $("renew-pro-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const it = state.renewItem;
+    if (!it) return;
+    const mode = $("rp-mode").value;
+    const body = {
+      mode,
+      calc_from: $("rp-calc-from").value,
+      amount_vnd: Number($("rp-amount").value || 0),
+      note: $("rp-note").value.trim(),
+    };
+    if (mode === "preset") body.preset = $("rp-preset").value;
+    else if (mode === "add_days") body.days = Number($("rp-days").value || 0);
+    else if (mode === "exact_date") body.exact_date = $("rp-exact-date").value;
+
+    const btn = $("btn-rp-submit");
+    try {
+      btn.disabled = true;
+      const res = await api(`/licenses/${encodeURIComponent(it.license_key)}/renew-pro`, { method: "POST", body });
+      $("modal-renew-pro").classList.add("hidden");
+      const newExp = res.item?.is_pro_perpetual ? "Vĩnh viễn" : (res.item?.pro_expires_at || "");
+      toast(`Đã gia hạn Pro cho ${it.license_key} → ${newExp}`);
+      if (state.drawerKey === it.license_key) await openDrawer(it.license_key);
+      if (state.activeTab === "licenses") await loadLicenses();
+      if (state.activeTab === "overview") await loadOverview();
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("ck-mode-tabs").addEventListener("click", (e) => {
+    const btn = e.target.closest(".seg-btn");
+    if (!btn) return;
+    state.createModalMode = btn.dataset.mode;
+    $("ck-mode-tabs").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    $("ck-email-fields").classList.toggle("hidden", state.createModalMode === "legacy_key_only");
+  });
 
   $("create-key-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const proDays = Number($("ck-pro-days").value || 0);
-    const proPerp = $("ck-pro-perp").checked;
+    const baseDur = $("ck-duration").value;
+    const proDur = $("ck-pro-duration").value;
+    const proDays = proDur === "Tùy chỉnh" ? Number($("ck-pro-days").value || 0) : 0;
+    const qty = Number($("ck-quantity").value || 1);
+    const isLegacy = state.createModalMode === "legacy_key_only";
+    const payload = {
+      mode: isLegacy ? "legacy_key_only" : "standard",
+      customer_name: $("ck-name").value.trim(),
+      email: isLegacy ? "" : $("ck-email").value.trim(),
+      password: isLegacy ? "" : $("ck-password").value,
+      duration: baseDur,
+      pro_duration: proDur,
+      pro_days: proDays,
+      quantity: qty,
+      require_lps_registration: $("ck-require-reg").checked,
+      notes: $("ck-notes").value.trim(),
+    };
+    if (baseDur === "Ngày cụ thể") payload.expires_at = $("ck-base-expires").value.trim();
+    if (proDur === "Ngày cụ thể") payload.pro_expires_at = $("ck-pro-expires").value.trim();
     try {
-      const r = await api("/licenses", {
-        method: "POST",
-        body: {
-          customer_name: $("ck-name").value.trim(),
-          email: $("ck-email").value.trim(),
-          password: $("ck-password").value,
-          duration: $("ck-duration").value,
-          is_pro: proPerp || proDays > 0,
-          is_pro_perpetual: proPerp,
-          pro_days: proDays,
-          notes: $("ck-notes").value.trim(),
-        },
-      });
-      $("modal-create-key").classList.add("hidden");
-      $("create-key-form").reset();
-      toast(`Đã tạo key ${r.item.license_key}`);
-      await loadLicenses();
-      openDrawer(r.item.license_key);
+      const r = await api("/licenses", { method: "POST", body: payload });
+      const items = r.items || [r.item];
+      toast(items.length === 1 ? `Đã tạo key ${items[0].license_key}` : `Đã tạo ${items.length} key mới`);
+      renderCreatedKeysResult(items);
+      if (state.activeTab === "licenses") loadLicenses();
     } catch (err) {
       toast(err.message, "err");
     }
@@ -764,7 +1617,8 @@
     updateLpsPill(st.connected, st.admin_email);
 
     const rp = cfg.lps_registration_policy || {};
-    $("set-reg-form-enabled").checked = rp.enabled !== false;
+    const scope = rp.target_scope || (rp.enabled === false ? "OFF" : "ALL");
+    $("set-reg-target-scope").value = scope;
     $("set-reg-prompt-mode").value = rp.prompt_mode || "mandatory";
     $("set-reg-cache-min").value = rp.lps_check_cache_minutes ?? 10;
     $("set-reg-require-lps-verified").checked = rp.require_verified_on_lps !== false;
@@ -878,7 +1732,8 @@
         method: "PUT",
         body: {
           lps_registration_policy: {
-            enabled: $("set-reg-form-enabled").checked,
+            target_scope: $("set-reg-target-scope").value,
+            enabled: $("set-reg-target-scope").value !== "OFF",
             prompt_mode: $("set-reg-prompt-mode").value,
             lps_check_cache_minutes: Number($("set-reg-cache-min").value || 0),
             require_verified_on_lps: $("set-reg-require-lps-verified").checked,
@@ -909,6 +1764,46 @@
       toast(err.message, "err");
     }
   });
+
+  async function runBulkFilterRollout(dryRun) {
+    const flt = {
+      created_from: $("bulk-created-from").value.trim(),
+      created_to: $("bulk-created-to").value.trim(),
+      source_type: $("bulk-source").value,
+      order_by: $("bulk-order-by").value,
+      limit: Number($("bulk-limit").value || 0),
+      only_without_email: $("bulk-only-no-email").checked,
+      only_not_targeted: $("bulk-only-not-targeted").checked,
+      only_activated: $("bulk-only-activated").checked,
+    };
+    const rule = $("bulk-rule").value;
+    const autoSel = $("bulk-auto-selected").checked;
+    if (!dryRun && !confirm(`Áp dụng quy tắc "${rule}" cho nhóm tài khoản khớp điều kiện lọc này?`)) return;
+    try {
+      const r = await api("/licenses/bulk-lps-registration", {
+        method: "POST",
+        body: { filter: flt, rule, dry_run: dryRun, auto_switch_to_selected: autoSel },
+      });
+      const box = $("bulk-filter-result");
+      const ps = r.pool_stats || {};
+      const poolLine = `<div class="small muted mt-1">Nhóm chưa có Email: Tổng <strong>${ps.total_without_email ?? 0}</strong> · Đã bật: <strong>${ps.already_targeted_without_email ?? 0}</strong> · Còn lại chưa bật: <strong>${ps.available_without_email ?? 0}</strong> · Phạm vi: <code>${esc(ps.current_target_scope || "ALL")}</code></div>`;
+      const sampleHtml = (r.sample || []).length
+        ? `<div class="key-batch-list mono mt-2">${r.sample.map((x) => `<div><strong>${esc(x.license_key)}</strong> · ${esc(x.customer_name || "—")} · <span class="muted">${esc((x.last_seen_at || x.created_at || "").slice(0, 16))} (${esc(x.source_type)})</span></div>`).join("")}${r.matched_count > r.sample.length ? `<div class="muted">... và còn ${r.matched_count - r.sample.length} tài khoản nữa</div>` : ""}</div>`
+        : `<div class="small muted mt-2">Không có tài khoản nào khớp bộ lọc.</div>`;
+      box.innerHTML = `
+        <div><strong>${dryRun ? "Xem trước (Dry-Run)" : "Đã áp dụng thành công"}:</strong> Khớp <strong>${r.matched_count}</strong> tài khoản${dryRun ? "" : ` · Đã cập nhật <strong>${r.updated_count}</strong>`}${r.auto_switched_to_selected ? " · Đã tự chuyển phạm vi sang <code>SELECTED</code>" : ""} (Quy tắc: <code>${esc(r.rule)}</code>).</div>
+        ${poolLine}
+        ${sampleHtml}
+      `;
+      box.classList.remove("hidden");
+      toast(dryRun ? `Tìm thấy ${r.matched_count} tài khoản khớp điều kiện` : `Đã áp dụng "${rule}" cho ${r.updated_count} tài khoản`);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  $("btn-bulk-filter-dry").addEventListener("click", () => runBulkFilterRollout(true));
+  $("btn-bulk-filter-apply").addEventListener("click", () => runBulkFilterRollout(false));
 
   // ---------------- TAB 5: Backups & Audit ----------------
   async function loadBackupsAndAudit() {

@@ -104,7 +104,12 @@
               <div class="small muted mt-1" id="banner-reg-desc">Đang tải cấu hình...</div>
             </div>
             <div class="btn-row">
-              <button class="btn btn-sm" id="btn-quick-toggle-reg">...</button>
+              <div class="segmented" id="scope-switcher" role="group" aria-label="Phạm vi mở Form đăng ký LPS">
+                <button type="button" class="seg-btn" data-scope="OFF">Tắt toàn bộ</button>
+                <button type="button" class="seg-btn" data-scope="SELECTED">Chỉ định từng TK</button>
+                <button type="button" class="seg-btn" data-scope="ALL">Bật toàn bộ</button>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-jump-targeted">Xem danh sách chỉ định</button>
             </div>
           </div>
 
@@ -123,6 +128,59 @@
                 <h2>Tình trạng gói Pro &amp; Hệ thống</h2>
               </div>
               <div class="panel-body" id="overview-pro-health"></div>
+            </div>
+          </div>
+
+          <!-- Monthly New Keys & Pro Renewal Statistics + Unified 4-Sheet Excel Export -->
+          <div class="panel mt-4">
+            <div class="panel-head">
+              <div>
+                <h2>Thống kê Key mua mới &amp; Gia hạn Pro theo tháng</h2>
+                <div class="small muted mt-1" id="monthly-summary-sub">Tổng hợp theo tháng · Xuất 1 file Excel duy nhất gồm 5 sheet (Tổng hợp / Giao dịch / Từng key / Theo khách / Gia_Hạn)</div>
+              </div>
+              <div class="btn-row">
+                <select id="monthly-year-select" class="select-sm" aria-label="Chọn năm">
+                  <option value="ALL">Tất cả các năm</option>
+                </select>
+                <select id="monthly-source-select" class="select-sm" aria-label="Chọn nguồn key">
+                  <option value="ALL">Tất cả nguồn key</option>
+                  <option value="NEW_V2_ONLY">Chỉ key mới tạo trên v2</option>
+                  <option value="LEGACY_ISSUED">Cấp dạng cũ (v2)</option>
+                  <option value="ADMIN_CREATED">Admin tạo</option>
+                  <option value="DIRECT_REGISTER">Đăng ký trực tiếp</option>
+                  <option value="LEGACY_IMPORT">Import server cũ</option>
+                </select>
+                <select id="monthly-event-select" class="select-sm" aria-label="Loại giao dịch">
+                  <option value="ALL">Tất cả giao dịch</option>
+                  <option value="NEW_PURCHASE">Chỉ mua mới</option>
+                  <option value="PRO_RENEWAL">Chỉ gia hạn / nâng cấp Pro</option>
+                </select>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-export-monthly-xlsx">Xuất Excel tổng hợp (5 sheet .xlsx)</button>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div id="monthly-bars" class="monthly-bars mb-3"></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Tháng</th>
+                      <th class="num">Mua mới</th>
+                      <th class="num">Cấp dạng cũ</th>
+                      <th class="num">Admin tạo</th>
+                      <th class="num">ĐK trực tiếp</th>
+                      <th class="num">Import cũ</th>
+                      <th class="num">Gia hạn Pro</th>
+                      <th class="num">Tổng GD</th>
+                      <th class="num">Có Pro</th>
+                      <th class="num">Đã KH</th>
+                      <th class="num">Có Email</th>
+                      <th>Xuất Excel</th>
+                    </tr>
+                  </thead>
+                  <tbody id="monthly-table-body"></tbody>
+                </table>
+              </div>
             </div>
           </div>
         </section>
@@ -199,13 +257,85 @@
               <input type="search" id="lic-search" placeholder="Tìm theo key CBPR-, tên khách, email, mã máy..." />
             </div>
             <div class="btn-row">
-              <button class="btn btn-secondary hidden" id="btn-sync-selected">Đồng bộ mục đã chọn (<span id="selected-count">0</span>)</button>
+              <div id="bulk-action-bar" class="bulk-bar hidden">
+                <span class="small muted">Đã chọn <strong id="selected-count">0</strong>:</span>
+                <button class="btn btn-primary btn-sm" id="btn-bulk-require">Chỉ định bổ sung Email</button>
+                <button class="btn btn-secondary btn-sm" id="btn-bulk-default">Bỏ chỉ định</button>
+                <button class="btn btn-secondary btn-sm" id="btn-bulk-exempt">Miễn trừ</button>
+                <button class="btn btn-secondary btn-sm" id="btn-sync-selected">Đồng bộ LPS</button>
+                <button class="btn btn-danger btn-sm" id="btn-bulk-delete">Xóa đã chọn</button>
+              </div>
+              <button class="btn btn-secondary" id="btn-lic-export-all">Xuất Excel tổng hợp (5 sheet)</button>
+              <button class="btn btn-secondary" id="btn-toggle-count-picker">⚡ Bật theo số lượng N</button>
               <button class="btn btn-primary" id="btn-open-create-key">+ Cấp Key mới</button>
+            </div>
+          </div>
+
+          <!-- Panel: Lọc chưa có Email & Bật chỉ định theo số lượng N -->
+          <div id="count-picker-panel" class="panel mb-3 hidden">
+            <div class="panel-head">
+              <div>
+                <h2>Lọc tài khoản chưa có Email &amp; Bật chỉ định theo số lượng</h2>
+                <div class="small muted mt-1" id="cp-pool-summary">Đang tải thống kê nhóm chưa có Email...</div>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-close-count-picker">Thu gọn ✕</button>
+            </div>
+            <div class="panel-body">
+              <div class="cp-controls-grid">
+                <div class="field">
+                  <span>Số lượng tài khoản cần bật (N)</span>
+                  <div class="cp-count-row">
+                    <input type="number" id="cp-count" min="1" max="1000" value="10" style="width:110px" />
+                    <div class="btn-row">
+                      <button type="button" class="btn btn-secondary btn-xs cp-preset" data-n="5">5</button>
+                      <button type="button" class="btn btn-secondary btn-xs cp-preset" data-n="10">10</button>
+                      <button type="button" class="btn btn-secondary btn-xs cp-preset" data-n="20">20</button>
+                      <button type="button" class="btn btn-secondary btn-xs cp-preset" data-n="50">50</button>
+                      <button type="button" class="btn btn-secondary btn-xs cp-preset" data-n="100">100</button>
+                      <button type="button" class="btn btn-secondary btn-xs" id="btn-cp-all-rem">Tất cả còn lại</button>
+                    </div>
+                  </div>
+                </div>
+                <label class="field">
+                  <span>Thứ tự ưu tiên chọn N tài khoản</span>
+                  <select id="cp-order">
+                    <option value="last_seen_desc" selected>Hoạt động gần nhất trước (Khuyến nghị)</option>
+                    <option value="created_desc">Tài khoản mới tạo nhất trước</option>
+                    <option value="created_asc">Tài khoản lâu năm / cũ nhất trước</option>
+                    <option value="pro_first">Ưu tiên khách đang dùng gói Pro</option>
+                    <option value="random">Chọn ngẫu nhiên N tài khoản</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Nguồn key</span>
+                  <select id="cp-source">
+                    <option value="ALL">Tất cả nguồn</option>
+                    <option value="LEGACY_IMPORT">Import từ server cũ</option>
+                    <option value="LEGACY_ISSUED">Key cấp dạng cũ</option>
+                    <option value="ADMIN_CREATED">Admin tạo</option>
+                  </select>
+                </label>
+              </div>
+              <div class="btn-row mt-2" style="gap:16px">
+                <label class="checkbox-inline"><input type="checkbox" id="cp-only-not-targeted" checked /> Bỏ qua tài khoản đã bật đợt trước (cuốn chiếu)</label>
+                <label class="checkbox-inline"><input type="checkbox" id="cp-only-activated" /> Chỉ lấy máy đã kích hoạt</label>
+                <label class="checkbox-inline"><input type="checkbox" id="cp-only-pro" /> Chỉ lấy khách có gói Pro</label>
+                <label class="checkbox-inline"><input type="checkbox" id="cp-auto-selected" checked /> Tự chuyển phạm vi sang <strong>SELECTED</strong></label>
+              </div>
+              <div class="btn-row mt-3">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cp-preview">1. Lọc &amp; Xem trước N tài khoản chưa có Email</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-cp-apply" disabled>2. Bật chỉ định cho (<span id="cp-apply-count">0</span>) tài khoản đã chọn</button>
+              </div>
+              <div id="cp-preview-box" class="mt-3 hidden"></div>
             </div>
           </div>
 
           <div class="filter-bar" id="lic-filter-bar">
             <button class="chip active" data-filter="all">Tất cả</button>
+            <button class="chip" data-filter="targeted_reg">Đang chỉ định bổ sung Email</button>
+            <button class="chip" data-filter="will_show_form">Sẽ hiện Form LPS</button>
+            <button class="chip" data-filter="legacy_issued">Key cấp dạng cũ</button>
+            <button class="chip" data-filter="unactivated">Chưa kích hoạt</button>
             <button class="chip" data-filter="no_email">Chưa có Email</button>
             <button class="chip" data-filter="ready_sync">Sẵn sàng đồng bộ LPS</button>
             <button class="chip" data-filter="synced">Đã đồng bộ LPS</button>
@@ -228,8 +358,10 @@
                     <th>Bản nền</th>
                     <th>Gói Pro (còn lại)</th>
                     <th>Thiết bị</th>
+                    <th>Bổ sung Email</th>
                     <th>Đồng bộ LPS</th>
                     <th>Hoạt động cuối</th>
+                    <th style="width:185px">Thao tác</th>
                   </tr>
                 </thead>
                 <tbody id="lic-table-body"></tbody>
@@ -334,9 +466,13 @@
               <form id="settings-form" class="settings-grid">
                 <div>
                   <h3 class="subhead">Điều khiển Form đăng ký LPS trên LiveVocal</h3>
-                  <label class="checkbox-row mb-2">
-                    <input type="checkbox" id="set-reg-form-enabled" checked />
-                    <span><strong>Bật yêu cầu App hiện Form đăng ký tài khoản LPS Center</strong></span>
+                  <label class="field mb-2">
+                    <span><strong>Phạm vi yêu cầu App hiện Form bổ sung Email / LPS Center</strong></span>
+                    <select id="set-reg-target-scope">
+                      <option value="OFF">Tắt toàn bộ (OFF — không hiện Form cho ai)</option>
+                      <option value="SELECTED">Chỉ định từng tài khoản (SELECTED — chỉ các key được gắn cờ)</option>
+                      <option value="ALL">Bật toàn bộ (ALL — tất cả key chưa có LPS, trừ key miễn trừ)</option>
+                    </select>
                   </label>
                   <div class="two-col-tight">
                     <label class="field">
@@ -432,6 +568,88 @@
               </form>
             </div>
           </div>
+
+          <div class="panel mt-4">
+            <div class="panel-head">
+              <h2>Chỉ định hàng loạt tài khoản cần bổ sung Email (Theo mốc ngày / nguồn key / theo đợt)</h2>
+              <span class="badge badge-blue">Dùng cho chế độ SELECTED</span>
+            </div>
+            <div class="panel-body">
+              <p class="muted small mb-3">
+                Chọn nhanh một nhóm tài khoản theo mốc ngày tạo hoặc nguồn key (ví dụ: tất cả key tạo từ ngày <code>2026-12-01</code> trở đi, hoặc 20 khách chưa có email tiếp theo) để chỉ định mở Form bổ sung Email thay vì bật toàn bộ hệ thống.
+              </p>
+              <div class="settings-grid">
+                <div class="form-stack">
+                  <div class="two-col-tight">
+                    <label class="field">
+                      <span>Từ ngày tạo (tùy chọn)</span>
+                      <input type="date" id="bulk-created-from" />
+                    </label>
+                    <label class="field">
+                      <span>Đến ngày tạo (tùy chọn)</span>
+                      <input type="date" id="bulk-created-to" />
+                    </label>
+                  </div>
+                  <div class="two-col-tight">
+                    <label class="field">
+                      <span>Nguồn key</span>
+                      <select id="bulk-source">
+                        <option value="ALL">Tất cả nguồn</option>
+                        <option value="LEGACY_ISSUED">Key cấp dạng cũ (LEGACY_ISSUED)</option>
+                        <option value="LEGACY_IMPORT">Import từ server cũ (LEGACY_IMPORT)</option>
+                        <option value="ADMIN_CREATED">Admin tạo (ADMIN_CREATED)</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>Thứ tự ưu tiên</span>
+                      <select id="bulk-order-by">
+                        <option value="last_seen_desc" selected>Hoạt động gần nhất trước</option>
+                        <option value="created_desc">Mới tạo nhất trước</option>
+                        <option value="created_asc">Cũ nhất trước</option>
+                        <option value="pro_first">Ưu tiên gói Pro</option>
+                        <option value="random">Ngẫu nhiên</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>Giới hạn số key mỗi đợt (0 = tất cả)</span>
+                      <input type="number" id="bulk-limit" min="0" max="1000" value="0" />
+                    </label>
+                  </div>
+                </div>
+                <div class="form-stack">
+                  <label class="field">
+                    <span>Quy tắc áp dụng cho nhóm lọc được</span>
+                    <select id="bulk-rule">
+                      <option value="require">Chỉ định BẮT BUỘC bổ sung Email (require)</option>
+                      <option value="default">Đưa về Mặc định / Bỏ chỉ định (default)</option>
+                      <option value="exempt">Miễn trừ không mở Form (exempt)</option>
+                    </select>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="bulk-only-no-email" checked />
+                    <span>Chỉ lọc tài khoản chưa có Email / chưa đồng bộ LPS</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="bulk-only-not-targeted" checked />
+                    <span>Bỏ qua tài khoản đã chỉ định ở đợt trước (cuốn chiếu)</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="bulk-only-activated" />
+                    <span>Chỉ lọc tài khoản đã kích hoạt trên máy khách</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="bulk-auto-selected" checked />
+                    <span>Tự chuyển phạm vi sang Chỉ định từng TK (SELECTED) khi bật</span>
+                  </label>
+                  <div class="btn-row mt-2">
+                    <button type="button" class="btn btn-secondary" id="btn-bulk-filter-dry">1. Xem trước danh sách (Dry-Run)</button>
+                    <button type="button" class="btn btn-primary" id="btn-bulk-filter-apply">2. Áp dụng chỉ định</button>
+                  </div>
+                </div>
+              </div>
+              <div id="bulk-filter-result" class="preview-box mt-4 hidden"></div>
+            </div>
+          </div>
         </section>
 
         <!-- TAB 5: BACKUPS & AUDIT -->
@@ -470,6 +688,11 @@
                 <select id="audit-action-filter" class="select-sm">
                   <option value="">Tất cả hành động</option>
                   <option value="TOGGLE_LPS_REGISTRATION_FORM">TOGGLE_LPS_REGISTRATION_FORM</option>
+                  <option value="ADMIN_CREATE_LEGACY_KEY">ADMIN_CREATE_LEGACY_KEY</option>
+                  <option value="ADMIN_BULK_LPS_REG_RULE">ADMIN_BULK_LPS_REG_RULE</option>
+                  <option value="EXPORT_MONTHLY_EXCEL">EXPORT_MONTHLY_EXCEL</option>
+                  <option value="EXPORT_EMAIL_REPORT">EXPORT_EMAIL_REPORT</option>
+                  <option value="EXPORT_EMAIL_REPORT_WITH_PASSWORDS">EXPORT_EMAIL_REPORT_WITH_PASSWORDS</option>
                   <option value="LPS_ACCOUNT_VERIFIED_LIVE">LPS_ACCOUNT_VERIFIED_LIVE</option>
                   <option value="ADMIN_CHECK_LPS_ACCOUNT">ADMIN_CHECK_LPS_ACCOUNT</option>
                   <option value="IMPORT_JSON">IMPORT_JSON</option>
@@ -529,18 +752,24 @@
         <button class="btn btn-ghost btn-sm" data-close-modal="modal-create-key">✕</button>
       </div>
       <form id="create-key-form" class="form-stack modal-body">
+        <div class="segmented" id="ck-mode-tabs">
+          <button type="button" class="seg-btn active" data-mode="legacy_key_only">Key dạng cũ (Không Email)</button>
+          <button type="button" class="seg-btn" data-mode="standard">Key kèm Email &amp; MK</button>
+        </div>
         <label class="field">
           <span>Tên khách hàng</span>
           <input type="text" id="ck-name" placeholder="Nguyễn Văn A" />
         </label>
-        <label class="field">
-          <span>Email (tùy chọn)</span>
-          <input type="email" id="ck-email" placeholder="khach@gmail.com" />
-        </label>
-        <label class="field">
-          <span>Mật khẩu chuẩn LPS (tùy chọn, ≥ 8 ký tự)</span>
-          <input type="text" id="ck-password" placeholder="Để trống nếu chưa có" />
-        </label>
+        <div id="ck-email-fields" class="form-stack hidden">
+          <label class="field">
+            <span>Email (tùy chọn)</span>
+            <input type="email" id="ck-email" placeholder="khach@gmail.com" />
+          </label>
+          <label class="field">
+            <span>Mật khẩu chuẩn LPS (tùy chọn, ≥ 8 ký tự)</span>
+            <input type="text" id="ck-password" placeholder="Để trống nếu chưa có" />
+          </label>
+        </div>
         <div class="two-col-tight">
           <label class="field">
             <span>Thời hạn bản nền</span>
@@ -551,16 +780,48 @@
               <option value="3 tháng">3 tháng</option>
               <option value="1 tháng">1 tháng</option>
               <option value="7 ngày">7 ngày</option>
+              <option value="Ngày cụ thể">Chọn ngày hết hạn cụ thể...</option>
             </select>
           </label>
           <label class="field">
-            <span>Số ngày Pro (0 = không Pro)</span>
-            <input type="number" id="ck-pro-days" min="0" value="0" />
+            <span>Gói Pro</span>
+            <select id="ck-pro-duration">
+              <option value="Không có">Không có</option>
+              <option value="7 ngày">7 ngày</option>
+              <option value="1 tháng">1 tháng</option>
+              <option value="3 tháng">3 tháng</option>
+              <option value="6 tháng">6 tháng</option>
+              <option value="1 năm">1 năm</option>
+              <option value="Vĩnh viễn">Vĩnh viễn</option>
+              <option value="Tùy chỉnh">Tùy chỉnh số ngày</option>
+              <option value="Ngày cụ thể">Chọn ngày hết hạn cụ thể...</option>
+            </select>
+          </label>
+        </div>
+        <div class="two-col-tight">
+          <label class="field hidden" id="ck-base-expires-wrap">
+            <span>Ngày hết hạn bản nền</span>
+            <input type="date" id="ck-base-expires" />
+          </label>
+          <label class="field">
+            <span>Ngày hết hạn Pro</span>
+            <input type="date" id="ck-pro-expires" disabled />
+            <span class="small muted" id="ck-pro-expires-hint">Chưa bật gói Pro</span>
+          </label>
+        </div>
+        <div class="two-col-tight">
+          <label class="field hidden" id="ck-pro-days-wrap">
+            <span>Số ngày Pro tùy chỉnh</span>
+            <input type="number" id="ck-pro-days" min="1" value="30" />
+          </label>
+          <label class="field">
+            <span>Số lượng key (1–50)</span>
+            <input type="number" id="ck-quantity" min="1" max="50" value="1" />
           </label>
         </div>
         <label class="checkbox-row">
-          <input type="checkbox" id="ck-pro-perp" />
-          <span>Gói Pro vĩnh viễn</span>
+          <input type="checkbox" id="ck-require-reg" checked />
+          <span>Chỉ định yêu cầu bổ sung Email khi mở app</span>
         </label>
         <label class="field">
           <span>Ghi chú</span>
@@ -569,6 +830,92 @@
         <div class="modal-foot">
           <button type="button" class="btn btn-secondary" data-close-modal="modal-create-key">Hủy</button>
           <button type="submit" class="btn btn-primary">Tạo Key</button>
+        </div>
+      </form>
+      <div id="ck-result-view" class="form-stack modal-body hidden">
+        <div id="ck-result-box"></div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" id="btn-ck-create-another">+ Tạo key khác</button>
+          <button type="button" class="btn btn-primary" data-close-modal="modal-create-key">Đóng</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Renew Pro Modal -->
+  <div id="modal-renew-pro" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>Gia hạn gói Pro</h2>
+        <button class="btn btn-ghost btn-sm" data-close-modal="modal-renew-pro">✕</button>
+      </div>
+      <form id="renew-pro-form" class="form-stack modal-body">
+        <div class="alert" style="background:#f0fdfa;border:1px solid #99f6e4;color:#0f766e" id="rp-current-info">
+          Đang tải thông tin key...
+        </div>
+        <div class="field">
+          <span>Chọn nhanh gói gia hạn Pro</span>
+          <div class="btn-row" style="flex-wrap:wrap;gap:6px" id="rp-preset-btns">
+            <button type="button" class="btn btn-secondary btn-xs rp-preset-btn" data-preset="7 ngày">+7 ngày</button>
+            <button type="button" class="btn btn-secondary btn-xs rp-preset-btn" data-preset="1 tháng">+1 tháng (30d)</button>
+            <button type="button" class="btn btn-secondary btn-xs rp-preset-btn" data-preset="3 tháng">+3 tháng (90d)</button>
+            <button type="button" class="btn btn-secondary btn-xs rp-preset-btn" data-preset="6 tháng">+6 tháng (180d)</button>
+            <button type="button" class="btn btn-primary btn-xs rp-preset-btn" data-preset="1 năm">+1 năm (365d)</button>
+            <button type="button" class="btn btn-secondary btn-xs rp-preset-btn" data-preset="Vĩnh viễn">Pro Vĩnh viễn</button>
+          </div>
+        </div>
+        <div class="two-col-tight">
+          <label class="field">
+            <span>Hình thức gia hạn</span>
+            <select id="rp-mode">
+              <option value="preset" selected>Theo gói có sẵn</option>
+              <option value="add_days">Cộng số ngày tùy chỉnh</option>
+              <option value="exact_date">Chọn ngày hết hạn cụ thể</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Mốc tính hạn mới</span>
+            <select id="rp-calc-from">
+              <option value="auto" selected>Cộng dồn từ hạn Pro hiện tại (nếu còn hạn)</option>
+              <option value="now">Tính lại từ hôm nay</option>
+            </select>
+          </label>
+        </div>
+        <label class="field" id="rp-preset-wrap">
+          <span>Gói Pro</span>
+          <select id="rp-preset">
+            <option value="7 ngày">7 ngày (7 ngày)</option>
+            <option value="1 tháng">1 tháng (30 ngày)</option>
+            <option value="3 tháng">3 tháng (90 ngày)</option>
+            <option value="6 tháng">6 tháng (180 ngày)</option>
+            <option value="1 năm" selected>1 năm (365 ngày)</option>
+            <option value="Vĩnh viễn">Vĩnh viễn</option>
+          </select>
+        </label>
+        <label class="field hidden" id="rp-days-wrap">
+          <span>Số ngày cộng thêm</span>
+          <input type="number" id="rp-days" min="1" max="36500" value="30" />
+        </label>
+        <label class="field hidden" id="rp-date-wrap">
+          <span>Ngày hết hạn Pro mới</span>
+          <input type="date" id="rp-exact-date" />
+        </label>
+        <div class="two-col-tight">
+          <label class="field">
+            <span>Số tiền (VNĐ — tùy chọn, để xuất Excel)</span>
+            <input type="number" id="rp-amount" min="0" step="1000" value="0" />
+          </label>
+          <label class="field">
+            <span>Ghi chú gia hạn</span>
+            <input type="text" id="rp-note" placeholder="VD: Gia hạn 1 năm qua Zalo..." />
+          </label>
+        </div>
+        <div class="alert" style="background:#fffbeb;border:1px solid #fde68a;color:#92400e" id="rp-preview">
+          Xem trước hạn Pro mới...
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-renew-pro">Hủy</button>
+          <button type="submit" class="btn btn-primary" id="btn-rp-submit">Xác nhận gia hạn Pro</button>
         </div>
       </form>
     </div>

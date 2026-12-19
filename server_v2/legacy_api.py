@@ -24,6 +24,7 @@ from .license_logic import (
     legacy_response,
     normalize_email,
     normalize_key,
+    normalize_lps_registration_policy,
     now_vn,
     sanitize_lps_device_payload,
     validate_lps_password,
@@ -124,7 +125,7 @@ def resolve_lps_registration(
 
     Trả về `(updated_row, lps_registration_signal, migration_signal, live_check_result)`.
     """
-    policy = {**DEFAULT_LPS_REGISTRATION_POLICY, **(db.get_setting("lps_registration_policy") or {})}
+    policy = normalize_lps_registration_policy(db.get_setting("lps_registration_policy"))
     now_s = now_s or fmt_vn(now_vn())
     live_res: dict[str, Any] | None = None
 
@@ -301,7 +302,7 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
                 "pro_expires_at": row.get("pro_expires_at"),
                 "pro_days_remaining": ent["pro_days_remaining"],
                 "is_pro_perpetual": ent["is_pro_perpetual"],
-                "pro_expired": bool(row.get("pro_expired") or ent["pro_status"] == "EXPIRED"),
+                "pro_expired": bool(ent["pro_status"] == "EXPIRED"),
                 "server_time": now_s,
                 "server_timezone": "UTC+7",
                 "verification_method": verification_method,

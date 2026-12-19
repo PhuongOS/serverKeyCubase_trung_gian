@@ -305,8 +305,8 @@ input:focus, select:focus, textarea:focus {
   display: flex; align-items: center; justify-content: center; padding: 16px;
 }
 .modal-card {
-  width: 100%; max-width: 480px; background: var(--surface);
-  border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden;
+  width: 100%; max-width: 520px; max-height: 92vh; overflow-y: auto; background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius);
 }
 .modal-head {
   padding: 14px 18px; border-bottom: 1px solid var(--border);
@@ -329,6 +329,150 @@ input:focus, select:focus, textarea:focus {
 }
 .toast.ok { background: var(--accent); }
 .toast.err { background: var(--danger); }
+
+/* Segmented Scope Switcher & Legacy Key Result */
+.segmented {
+  display: inline-flex;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+  gap: 2px;
+}
+.seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 6px 10px;
+  font-size: 12.5px;
+  font-weight: 550;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.seg-btn:hover { color: var(--text); }
+.seg-btn.active {
+  background: var(--accent);
+  color: #fff;
+}
+.seg-btn.active.seg-off { background: var(--text-muted); }
+.seg-btn.active.seg-selected { background: var(--blue, #2563eb); }
+
+.bulk-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.btn-xs {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+
+.key-result-hero {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 16px;
+  margin-bottom: 12px;
+}
+.key-result-code {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--accent);
+  word-break: break-all;
+}
+.key-result-msg {
+  width: 100%;
+  min-height: 92px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  resize: vertical;
+}
+.key-batch-list {
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  background: var(--bg);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+.reg-toggle-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  padding: 3px 8px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.reg-toggle-btn:hover { border-color: var(--accent); color: var(--text); }
+.reg-toggle-btn.is-require { background: #dbeafe; border-color: #93c5fd; color: #1d4ed8; }
+.reg-toggle-btn.is-exempt { background: #f1f5f9; border-color: #cbd5e1; color: #64748b; }
+.reg-toggle-btn.is-done { background: #ccfbf1; border-color: #5eead4; color: #0f766e; cursor: default; }
+
+.cp-controls-grid {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr 0.9fr;
+  gap: 12px;
+  align-items: end;
+}
+.cp-count-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.cp-preview-wrap {
+  max-height: 270px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.monthly-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mbar-row {
+  display: grid;
+  grid-template-columns: 72px 1fr 110px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.mbar-track {
+  height: 16px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  overflow: hidden;
+}
+.mbar-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 99px;
+  min-width: 4px;
+}
+@media (max-width: 960px) {
+  .cp-controls-grid { grid-template-columns: 1fr; }
+}
 
 .mobile-only { display: none; }
 @media (max-width: 960px) {

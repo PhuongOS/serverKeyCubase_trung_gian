@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS licenses (
     lps_downgraded_at TEXT,
     lps_sync_error TEXT,
     skip_lps_registration INTEGER NOT NULL DEFAULT 0,
+    require_lps_registration INTEGER NOT NULL DEFAULT 0,
 
     notes TEXT DEFAULT '',
     raw_legacy_json TEXT,
@@ -127,6 +128,28 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS license_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    license_key TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    event_month TEXT NOT NULL,
+    customer_name TEXT DEFAULT '',
+    email TEXT,
+    source_type TEXT DEFAULT '',
+    package_label TEXT DEFAULT '',
+    days_added INTEGER DEFAULT 0,
+    old_pro_expires_at TEXT,
+    new_pro_expires_at TEXT,
+    amount_vnd INTEGER DEFAULT 0,
+    note TEXT DEFAULT '',
+    actor TEXT DEFAULT 'admin',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tx_key ON license_transactions(license_key);
+CREATE INDEX IF NOT EXISTS idx_tx_type_month ON license_transactions(event_type, event_month);
+CREATE INDEX IF NOT EXISTS idx_tx_created ON license_transactions(created_at DESC);
 """
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -189,6 +212,9 @@ class Database:
             existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(licenses)").fetchall()}
             if "skip_lps_registration" not in existing_cols:
                 conn.execute("ALTER TABLE licenses ADD COLUMN skip_lps_registration INTEGER NOT NULL DEFAULT 0")
+            if "require_lps_registration" not in existing_cols:
+                conn.execute("ALTER TABLE licenses ADD COLUMN require_lps_registration INTEGER NOT NULL DEFAULT 0")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_licenses_req_reg ON licenses(require_lps_registration)")
             for k, val in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?)",
@@ -205,6 +231,126 @@ class Database:
                     "INSERT INTO admin_users(username, password_hash, role, created_at) VALUES (?, ?, 'ADMIN', ?)",
                     (config.admin_username, generate_password_hash(pwd), now_s),
                 )
+            # Backfill idempotent bảng license_transactions cho các key và lịch sử gia hạn cũ
+            self._backfill_transactions_locked(conn, now_s)
+
+    def _backfill_transactions_locked(self, conn: sqlite3.Connection, now_s: str) -> None:
+        # 1) Đảm bảo mọi key đang tồn tại đều có ít nhất 1 giao dịch NEW_PURCHASE (idempotent)
+        missing_rows = conn.execute(
+            """
+            SELECT l.license_key, l.created_at, l.updated_at, l.customer_name, l.email,
+                   l.source_type, l.duration, l.is_pro, l.pro_duration, l.pro_expires_at, l.created_by
+            FROM licenses l
+            WHERE NOT EXISTS (
+                SELECT 1 FROM license_transactions t
+                WHERE t.license_key = l.license_key AND t.event_type = 'NEW_PURCHASE'
+            )
+            """
+        ).fetchall()
+        for r in missing_rows:
+            ts = (r["created_at"] or r["updated_at"] or now_s).strip()
+            event_month = ts[:7] if len(ts) >= 7 and ts[4] == "-" else now_s[:7]
+            is_pro = bool(r["is_pro"])
+            pkg = (r["pro_duration"] or "Pro") if is_pro else (r["duration"] or "Vĩnh viễn")
+            conn.execute(
+                """
+                INSERT INTO license_transactions(
+                    license_key, event_type, event_month, customer_name, email,
+                    source_type, package_label, days_added, old_pro_expires_at,
+                    new_pro_expires_at, amount_vnd, note, actor, created_at
+                ) VALUES (?, 'NEW_PURCHASE', ?, ?, ?, ?, ?, 0, NULL, ?, 0, ?, ?, ?)
+                """,
+                (
+                    r["license_key"],
+                    event_month,
+                    r["customer_name"] or "",
+                    r["email"] or None,
+                    r["source_type"] or "",
+                    pkg,
+                    r["pro_expires_at"] if is_pro else None,
+                    "Backfill từ dữ liệu key hiện có",
+                    r["created_by"] or "admin",
+                    ts,
+                ),
+            )
+
+        # 2) Một lần duy nhất: backfill các lần cộng ngày Pro cũ từ audit_logs
+        flag = conn.execute(
+            "SELECT value_json FROM app_settings WHERE key = 'tx_audit_backfill_v1_done'"
+        ).fetchone()
+        if flag is None:
+            audit_rows = conn.execute(
+                """
+                SELECT actor, target_key, details_json, created_at
+                FROM audit_logs
+                WHERE action = 'ADMIN_UPDATE_LICENSE'
+                  AND target_key IS NOT NULL
+                  AND details_json LIKE '%pro_add_days:%'
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
+            for ar in audit_rows:
+                try:
+                    details = json.loads(ar["details_json"] or "{}")
+                except ValueError:
+                    continue
+                changes = details.get("changed_fields") or details.get("changes") or []
+                days_added = 0
+                for ch in changes:
+                    if isinstance(ch, str) and ch.startswith("pro_add_days:"):
+                        try:
+                            days_added = int(ch.split(":", 1)[1].strip())
+                        except ValueError:
+                            days_added = 0
+                        break
+                if days_added <= 0:
+                    continue
+                ts = (ar["created_at"] or now_s).strip()
+                event_month = ts[:7] if len(ts) >= 7 and ts[4] == "-" else now_s[:7]
+                key = ar["target_key"]
+                exists = conn.execute(
+                    """
+                    SELECT 1 FROM license_transactions
+                    WHERE license_key = ? AND event_type = 'PRO_RENEWAL' AND created_at = ?
+                    LIMIT 1
+                    """,
+                    (key, ts),
+                ).fetchone()
+                if exists:
+                    continue
+                lic = conn.execute(
+                    "SELECT customer_name, email, source_type, pro_expires_at FROM licenses WHERE license_key = ?",
+                    (key,),
+                ).fetchone()
+                conn.execute(
+                    """
+                    INSERT INTO license_transactions(
+                        license_key, event_type, event_month, customer_name, email,
+                        source_type, package_label, days_added, old_pro_expires_at,
+                        new_pro_expires_at, amount_vnd, note, actor, created_at
+                    ) VALUES (?, 'PRO_RENEWAL', ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?, ?)
+                    """,
+                    (
+                        key,
+                        event_month,
+                        (lic["customer_name"] if lic else "") or "",
+                        (lic["email"] if lic else None),
+                        (lic["source_type"] if lic else "") or "",
+                        f"+{days_added} ngày",
+                        days_added,
+                        (lic["pro_expires_at"] if lic else None),
+                        "Backfill từ audit_logs (pro_add_days)",
+                        ar["actor"] or "admin",
+                        ts,
+                    ),
+                )
+            conn.execute(
+                """
+                INSERT INTO app_settings(key, value_json, updated_at) VALUES ('tx_audit_backfill_v1_done', 'true', ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = 'true', updated_at = excluded.updated_at
+                """,
+                (now_s,),
+            )
 
     def get_setting(self, key: str, default: Any = None) -> Any:
         with self.readonly() as conn:
@@ -226,6 +372,56 @@ class Database:
                 """,
                 (key, json.dumps(value, ensure_ascii=False), now_s),
             )
+
+    def record_transaction(
+        self,
+        *,
+        license_key: str,
+        event_type: str,
+        customer_name: str = "",
+        email: str | None = None,
+        source_type: str = "",
+        package_label: str = "",
+        days_added: int = 0,
+        old_pro_expires_at: str | None = None,
+        new_pro_expires_at: str | None = None,
+        amount_vnd: int = 0,
+        note: str = "",
+        actor: str = "admin",
+        created_at: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        ts = (created_at or fmt_vn(now_vn())).strip()
+        event_month = ts[:7] if len(ts) >= 7 and ts[4] == "-" else fmt_vn(now_vn())[:7]
+        params = (
+            license_key,
+            event_type,
+            event_month,
+            customer_name or "",
+            email or None,
+            source_type or "",
+            package_label or "",
+            int(days_added or 0),
+            old_pro_expires_at,
+            new_pro_expires_at,
+            max(0, int(amount_vnd or 0)),
+            note or "",
+            actor or "admin",
+            ts,
+        )
+        sql = """
+            INSERT INTO license_transactions(
+                license_key, event_type, event_month, customer_name, email,
+                source_type, package_label, days_added, old_pro_expires_at,
+                new_pro_expires_at, amount_vnd, note, actor, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        if conn is not None:
+            cur = conn.execute(sql, params)
+            return int(cur.lastrowid or 0)
+        with self.transaction() as c:
+            cur = c.execute(sql, params)
+            return int(cur.lastrowid or 0)
 
     def log_audit(
         self,

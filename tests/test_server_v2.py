@@ -784,3 +784,697 @@ def test_live_lps_account_checker_auto_verify_cache_and_fallback(v2_app):
     assert r_fb.status_code == 200
     assert r_fb.get_json()["valid"] is True
     assert r_fb.get_json()["lps_registration"]["show_form"] is True
+
+
+# ------------------------------------------------------------------
+# 7. Cấp Key dạng cũ (không cần Email) & Chỉ định từng tài khoản (SELECTED)
+# ------------------------------------------------------------------
+def test_legacy_key_only_single_batch_and_activation_flow(v2_app):
+    client = v2_app.test_client()
+    headers = _admin_login(client)
+
+    # 1. Cấp 1 key dạng cũ (không email, kể cả có truyền email cũng bị bỏ qua ở mode legacy_key_only)
+    r_one = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "mode": "legacy_key_only",
+            "customer_name": "Chị Cẩm Tú",
+            "email": "should-be-ignored@gmail.com",
+            "duration": "1 năm",
+            "pro_duration": "7 ngày",
+            "require_lps_registration": True,
+            "notes": "Khách Zalo",
+        },
+    )
+    assert r_one.status_code == 201
+    body = r_one.get_json()
+    assert body["count"] == 1
+    it = body["item"]
+    key = it["license_key"]
+    assert key.startswith("CBPR-")
+    assert it["source_type"] == "LEGACY_ISSUED"
+    assert it["auth_mode"] == "KEY_ONLY"
+    assert it["email"] is None
+    assert it["has_password"] is False
+    assert it["activated"] is False
+    assert it["expires_at"] is None  # Chỉ tính hạn bản nền khi khách kích hoạt
+    assert it["is_pro"] is True
+    assert it["pro_duration"] == "7 ngày"
+    assert it["pro_days_remaining"] == 7
+    assert it["require_lps_registration"] is True
+    assert it["lps_reg_rule"] == "require"
+    assert it["lps_sync_status"] == "PENDING_EMAIL"
+
+    # 2. Cấp hàng loạt 4 key dạng cũ (Pro Vĩnh viễn)
+    r_batch = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "mode": "legacy_key_only",
+            "customer_name": "Đợt 1",
+            "duration": "Vĩnh viễn",
+            "pro_duration": "Vĩnh viễn",
+            "quantity": 4,
+            "require_lps_registration": False,
+        },
+    )
+    assert r_batch.status_code == 201
+    b_data = r_batch.get_json()
+    assert b_data["count"] == 4
+    keys_batch = [x["license_key"] for x in b_data["items"]]
+    assert len(set(keys_batch)) == 4
+    assert all(x["is_pro_perpetual"] is True and x["email"] is None for x in b_data["items"])
+
+    # 3. Khách kích hoạt key đầu tiên trên máy thật (kèm lps_device 8 trường)
+    act = client.post(
+        "/activate_license",
+        headers={"X-Plain-Json": "1"},
+        json={
+            "key": key,
+            "machine_id": "NEW-LEGACY-MID-1",
+            "hardware_id": "NEW-HWID-1",
+            "lps_device": {
+                "hwidHash": "a" * 64,
+                "fingerprint": "a" * 64,
+                "hardwareInfo": {
+                    "cpuModel": "Intel Core i5-14600KF",
+                    "cpuCores": "14",
+                    "ramTotal": "32 GB",
+                    "gpuModel": "RTX 4060",
+                    "diskSerial": "DISK-123",
+                    "macAddress": "AA:BB:CC:DD:EE:FF",
+                    "hostname": "STUDIO-PC",
+                    "osBuild": "Windows 11",
+                },
+            },
+        },
+    )
+    assert act.status_code == 200
+    a_json = act.get_json()
+    assert a_json["success"] is True
+    assert a_json["expires_at"] is not None  # Đã tính hạn 1 năm từ lúc kích hoạt
+    assert a_json["is_pro"] is True
+    assert a_json["lps_registration"]["show_form"] is True
+
+
+def test_targeted_selected_scope_and_bulk_rollout(v2_app):
+    db = v2_app.extensions["server_v2_db"]
+    execute_import(db, _sample_firebase_backup())
+    client = v2_app.test_client()
+    headers = _admin_login(client)
+
+    # Tạo thêm 2 key cấp dạng cũ để test filter theo nguồn & mốc ngày
+    r_new = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={"mode": "legacy_key_only", "customer_name": "Khách mới", "duration": "Vĩnh viễn", "pro_duration": "Không có", "quantity": 2},
+    ).get_json()
+    new_keys = [x["license_key"] for x in r_new["items"]]
+
+    # Chuyển phạm vi sang SELECTED (chỉ các tài khoản được chỉ định mới mở Form)
+    r_scope = client.post("/admin/api/lps-registration/toggle", headers=headers, json={"target_scope": "SELECTED"})
+    assert r_scope.status_code == 200
+    assert r_scope.get_json()["lps_registration_policy"]["target_scope"] == "SELECTED"
+    assert r_scope.get_json()["lps_registration_policy"]["enabled"] is True
+
+    # Chưa chỉ định key nào -> cả Key 1 và Key 2 đều show_form=False
+    v1_before = client.post("/verify_license", headers={"X-Plain-Json": "1"}, json={"key": "CBPR-AAAA1111BBBB2222", "machine_id": "LEGACY-MID-1"}).get_json()
+    assert v1_before["lps_registration"]["target_scope"] == "SELECTED"
+    assert v1_before["lps_registration"]["show_form"] is False
+    assert v1_before["lps_registration"]["targeted"] is False
+
+    # Chỉ định đích danh Key 1 qua PATCH lps_reg_rule="require"
+    p1 = client.patch("/admin/api/licenses/CBPR-AAAA1111BBBB2222", headers=headers, json={"lps_reg_rule": "require"})
+    assert p1.status_code == 200
+    assert p1.get_json()["item"]["lps_reg_rule"] == "require"
+    assert p1.get_json()["item"]["will_show_lps_form"] is True
+
+    # Kiểm tra lại: Key 1 mở Form, Key 2 vẫn KHÔNG mở Form!
+    v1_after = client.post("/verify_license", headers={"X-Plain-Json": "1"}, json={"key": "CBPR-AAAA1111BBBB2222", "machine_id": "LEGACY-MID-1"}).get_json()
+    v2_after = client.post("/verify_license", headers={"X-Plain-Json": "1"}, json={"key": "CBPR-CCCC3333DDDD4444", "machine_id": "LEGACY-MID-2"}).get_json()
+    assert v1_after["lps_registration"]["show_form"] is True
+    assert v1_after["lps_registration"]["targeted"] is True
+    assert v2_after["lps_registration"]["show_form"] is False
+    assert v2_after["lps_registration"]["targeted"] is False
+
+    # Tắt toàn bộ (OFF) -> ngay cả Key 1 đang chỉ định cũng không mở Form
+    client.post("/admin/api/lps-registration/toggle", headers=headers, json={"target_scope": "OFF"})
+    v1_off = client.post("/verify_license", headers={"X-Plain-Json": "1"}, json={"key": "CBPR-AAAA1111BBBB2222", "machine_id": "LEGACY-MID-1"}).get_json()
+    assert v1_off["lps_registration"]["target_scope"] == "OFF"
+    assert v1_off["lps_registration"]["show_form"] is False
+
+    # Bật lại SELECTED, khách của Key 1 bổ sung email verified -> tự động tắt show_form cho Key 1
+    client.post("/admin/api/lps-registration/toggle", headers=headers, json={"target_scope": "SELECTED"})
+    bind = client.post(
+        "/v2/license/bind-email",
+        json={
+            "key": "CBPR-AAAA1111BBBB2222",
+            "machine_id": "LEGACY-MID-1",
+            "email": "khach1_bosung@gmail.com",
+            "password": "Password123",
+            "email_verified": True,
+        },
+    )
+    assert bind.status_code == 200
+    v1_done = client.post("/verify_license", headers={"X-Plain-Json": "1"}, json={"key": "CBPR-AAAA1111BBBB2222", "machine_id": "LEGACY-MID-1"}).get_json()
+    assert v1_done["lps_registration"]["has_lps_account"] is True
+    assert v1_done["lps_registration"]["show_form"] is False
+
+    # Bulk chỉ định theo bộ lọc (source_type=LEGACY_ISSUED, dry_run trước rồi áp dụng thật)
+    b_dry = client.post(
+        "/admin/api/licenses/bulk-lps-registration",
+        headers=headers,
+        json={"filter": {"source_type": "LEGACY_ISSUED", "only_without_email": True, "limit": 1}, "rule": "require", "dry_run": True},
+    ).get_json()
+    assert b_dry["matched_count"] == 1
+    assert b_dry["updated_count"] == 0
+
+    b_real = client.post(
+        "/admin/api/licenses/bulk-lps-registration",
+        headers=headers,
+        json={"filter": {"source_type": "LEGACY_ISSUED", "only_without_email": True}, "rule": "require", "dry_run": False},
+    ).get_json()
+    assert b_real["matched_count"] == 2
+    assert b_real["updated_count"] == 2
+    assert set(b_real["keys"]) == set(new_keys)
+
+    # Kiểm tra các bộ lọc mới trên GET /admin/api/licenses và /stats
+    lst_targeted = client.get("/admin/api/licenses?filter=targeted_reg", headers=headers).get_json()
+    assert lst_targeted["total"] >= 3
+    lst_legacy = client.get("/admin/api/licenses?filter=legacy_issued", headers=headers).get_json()
+    assert lst_legacy["total"] == 2
+    lst_unact = client.get("/admin/api/licenses?filter=unactivated", headers=headers).get_json()
+    assert lst_unact["total"] >= 2
+
+    st = client.get("/admin/api/stats", headers=headers).get_json()
+    assert st["target_scope"] == "SELECTED"
+    assert st["legacy_issued_keys"] == 2
+    assert st["targeted_registration"] >= 3
+    # 2 key mới chưa có email đang được chỉ định -> will_show_lps_form == 2 (vì Key 1 đã bổ sung email xong!)
+    assert st["will_show_lps_form"] == 2
+
+
+def test_bulk_enable_by_exact_count_waves_and_priority(v2_app):
+    db = v2_app.extensions["server_v2_db"]
+    client = v2_app.test_client()
+    headers = _admin_login(client)
+
+    # Bắt đầu từ trạng thái OFF để test auto_switch_to_selected
+    client.post("/admin/api/lps-registration/toggle", headers=headers, json={"target_scope": "OFF"})
+
+    # Tạo 6 key chưa có email + 1 key đã có email + 1 key thu hồi + 1 key miễn trừ
+    created = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={"mode": "legacy_key_only", "customer_name": "Pool", "duration": "Vĩnh viễn", "pro_duration": "Không có", "quantity": 9},
+    ).get_json()["items"]
+    keys = [x["license_key"] for x in created]
+
+    with db.transaction() as conn:
+        # 6 key hợp lệ chưa email với last_seen_at & is_pro khác nhau
+        conn.execute("UPDATE licenses SET last_seen_at = '2026-12-18 22:00:00', is_pro = 0 WHERE license_key = ?", (keys[0],))
+        conn.execute("UPDATE licenses SET last_seen_at = '2026-12-18 21:00:00', is_pro = 0 WHERE license_key = ?", (keys[1],))
+        conn.execute("UPDATE licenses SET last_seen_at = '2026-12-18 10:00:00', is_pro = 1, pro_expires_at = '2027-12-18 00:00:00' WHERE license_key = ?", (keys[2],))
+        conn.execute("UPDATE licenses SET last_seen_at = '2026-12-17 10:00:00', is_pro = 1, pro_expires_at = '2027-12-18 00:00:00' WHERE license_key = ?", (keys[3],))
+        conn.execute("UPDATE licenses SET last_seen_at = '2026-12-16 10:00:00', is_pro = 0 WHERE license_key = ?", (keys[4],))
+        conn.execute("UPDATE licenses SET last_seen_at = '2026-12-15 10:00:00', is_pro = 0 WHERE license_key = ?", (keys[5],))
+        # 3 key bị loại khỏi pool chưa có email
+        conn.execute("UPDATE licenses SET email = 'da_co@gmail.com', email_verified = 1 WHERE license_key = ?", (keys[6],))
+        conn.execute("UPDATE licenses SET revoked = 1 WHERE license_key = ?", (keys[7],))
+        conn.execute("UPDATE licenses SET skip_lps_registration = 1 WHERE license_key = ?", (keys[8],))
+
+    # Đợt 1 (Dry-Run): lọc N=2 theo hoạt động gần nhất -> phải ra đúng keys[0], keys[1]
+    w1_dry = client.post(
+        "/admin/api/licenses/bulk-lps-registration",
+        headers=headers,
+        json={
+            "rule": "require",
+            "dry_run": True,
+            "filter": {"only_without_email": True, "only_not_targeted": True, "order_by": "last_seen_desc", "limit": 2},
+        },
+    ).get_json()
+    assert w1_dry["matched_count"] == 2
+    assert w1_dry["updated_count"] == 0
+    assert w1_dry["keys"] == [keys[0], keys[1]]
+    assert w1_dry["pool_stats"]["available_without_email"] == 6
+    assert w1_dry["pool_stats"]["already_targeted_without_email"] == 0
+    assert w1_dry["pool_stats"]["current_target_scope"] == "OFF"
+
+    # Đợt 1 (Thật) + auto_switch_to_selected=True
+    w1_real = client.post(
+        "/admin/api/licenses/bulk-lps-registration",
+        headers=headers,
+        json={
+            "rule": "require",
+            "dry_run": False,
+            "auto_switch_to_selected": True,
+            "filter": {"only_without_email": True, "only_not_targeted": True, "order_by": "last_seen_desc", "limit": 2},
+        },
+    ).get_json()
+    assert w1_real["updated_count"] == 2
+    assert w1_real["keys"] == [keys[0], keys[1]]
+    assert w1_real["auto_switched_to_selected"] is True
+    assert w1_real["pool_stats"]["current_target_scope"] == "SELECTED"
+    assert w1_real["pool_stats"]["already_targeted_without_email"] == 2
+    assert w1_real["pool_stats"]["available_without_email"] == 4
+
+    # Đợt 2: lọc N=3 ưu tiên gói Pro -> phải lấy 2 key Pro (keys[2], keys[3]) + 1 key còn lại (keys[4]), KHÔNG trùng đợt 1!
+    w2_real = client.post(
+        "/admin/api/licenses/bulk-lps-registration",
+        headers=headers,
+        json={
+            "rule": "require",
+            "dry_run": False,
+            "filter": {"only_without_email": True, "only_not_targeted": True, "order_by": "pro_first", "limit": 3},
+        },
+    ).get_json()
+    assert w2_real["updated_count"] == 3
+    assert set(w2_real["keys"]).isdisjoint({keys[0], keys[1]})
+    assert w2_real["keys"][:2] == [keys[2], keys[3]]
+    assert w2_real["pool_stats"]["already_targeted_without_email"] == 5
+    assert w2_real["pool_stats"]["available_without_email"] == 1
+
+    # Đợt 3: nhập N=10 lớn hơn số còn lại (1) -> chỉ bật nốt keys[5]
+    w3_real = client.post(
+        "/admin/api/licenses/bulk-lps-registration",
+        headers=headers,
+        json={
+            "rule": "require",
+            "dry_run": False,
+            "filter": {"only_without_email": True, "only_not_targeted": True, "order_by": "random", "limit": 10},
+        },
+    ).get_json()
+    assert w3_real["updated_count"] == 1
+    assert w3_real["keys"] == [keys[5]]
+    assert w3_real["pool_stats"]["already_targeted_without_email"] == 6
+    assert w3_real["pool_stats"]["available_without_email"] == 0
+
+    # Kiểm tra /stats khớp pool
+    st = client.get("/admin/api/stats", headers=headers).get_json()
+    assert st["missing_email_targeted"] == 6
+    assert st["missing_email_available"] == 0
+    assert st["target_scope"] == "SELECTED"
+
+
+# ------------------------------------------------------------------
+# 8. Thời gian hết hạn tùy chỉnh khi tạo key + Thống kê tháng & Báo cáo Excel
+# ------------------------------------------------------------------
+def test_create_legacy_key_with_custom_expiry_dates(v2_app):
+    client = v2_app.test_client()
+    headers = _admin_login(client)
+
+    r_ok = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "mode": "legacy_key_only",
+            "customer_name": "Khách hẹn ngày cụ thể",
+            "duration": "Ngày cụ thể",
+            "expires_at": "2028-06-30",
+            "pro_duration": "Ngày cụ thể",
+            "pro_expires_at": "2027-06-30",
+        },
+    )
+    assert r_ok.status_code == 201
+    it = r_ok.get_json()["item"]
+    assert it["email"] is None
+    assert it["source_type"] == "LEGACY_ISSUED"
+    assert it["expires_at"] == "2028-06-30 23:59:59"
+    assert it["is_pro"] is True
+    assert it["pro_expires_at"] == "2027-06-30 23:59:59"
+    assert it["pro_days_remaining"] > 0
+
+    # Từ chối ngày ở quá khứ
+    r_past = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "mode": "legacy_key_only",
+            "duration": "Vĩnh viễn",
+            "pro_duration": "Ngày cụ thể",
+            "pro_expires_at": "2020-01-01",
+        },
+    )
+    assert r_past.status_code == 400
+
+
+def test_monthly_stats_and_monthly_excel_export(v2_app):
+    import io
+    from openpyxl import load_workbook
+
+    db = v2_app.extensions["server_v2_db"]
+    client = v2_app.test_client()
+    headers = _admin_login(client)
+
+    # Tạo 3 key mới và đặt các tháng tạo khác nhau
+    items = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={"mode": "legacy_key_only", "customer_name": "Theo tháng", "duration": "Vĩnh viễn", "pro_duration": "1 năm", "quantity": 3},
+    ).get_json()["items"]
+    with db.transaction() as conn:
+        conn.execute("UPDATE licenses SET created_at = '2026-10-15 10:00:00' WHERE license_key = ?", (items[0]["license_key"],))
+        conn.execute("UPDATE licenses SET created_at = '2026-12-02 10:00:00' WHERE license_key = ?", (items[1]["license_key"],))
+        conn.execute("UPDATE licenses SET created_at = '2026-12-18 10:00:00' WHERE license_key = ?", (items[2]["license_key"],))
+
+    ms = client.get("/admin/api/stats/monthly?year=2026&source=NEW_V2_ONLY", headers=headers).get_json()
+    assert ms["ok"] is True
+    assert ms["totals"]["total"] == 3
+    by_m = {m["month"]: m["total"] for m in ms["months"]}
+    assert by_m["2026-12"] == 2
+    assert by_m["2026-10"] == 1
+
+    # Tải Excel riêng tháng 2026-12 (file thống nhất 4 sheet)
+    resp = client.get("/admin/api/reports/monthly-keys.xlsx?month=2026-12&source=NEW_V2_ONLY", headers=headers)
+    assert resp.status_code == 200
+    assert "spreadsheetml.sheet" in resp.content_type
+    wb = load_workbook(io.BytesIO(resp.data))
+    assert wb.sheetnames == [
+        "Tong_hop_theo_thang",
+        "Chi_tiet_giao_dich",
+        "Chi_tiet_tung_key",
+        "Tong_hop_theo_khach",
+        "Gia_Hạn",
+    ]
+    ws_detail = wb["Chi_tiet_tung_key"]
+    # 4 dòng đầu là tiêu đề + header -> có đúng 2 dòng dữ liệu (row 5 và 6)
+    assert ws_detail.max_row == 6
+
+
+def test_email_supplemented_excel_dynamic_pro_countdown_330_to_300(v2_app):
+    import io
+    from openpyxl import load_workbook
+    from server_v2.excel_reports import build_email_supplemented_workbook
+
+    db = v2_app.extensions["server_v2_db"]
+    client = v2_app.test_client()
+    headers = _admin_login(client)
+
+    t0 = datetime(2026, 12, 18, 10, 0, 0, tzinfo=VN_TZ)
+    pro_exp_dt = t0 + timedelta(days=330)
+    pro_exp_str = pro_exp_dt.strftime("%Y-%m-%d 23:59:59")
+
+    # Tạo 1 key đã bổ sung email (Pro còn đúng 330 ngày tại t0) và 1 key chưa có email
+    r_has = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "customer_name": "Anh Hùng 330d",
+            "email": "hung330@gmail.com",
+            "password": "Password123",
+            "email_verified": True,
+            "duration": "Vĩnh viễn",
+            "pro_duration": "Ngày cụ thể",
+            "pro_expires_at": pro_exp_str,
+        },
+    ).get_json()["item"]
+    client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={"mode": "legacy_key_only", "customer_name": "Chưa Email", "duration": "Vĩnh viễn", "pro_duration": "Không có"},
+    )
+
+    with db.readonly() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM licenses").fetchall()]
+
+    # Xuất tại T0 -> phải ra đúng 330 ngày (và chỉ có 1 dòng tài khoản đã có Email)
+    xlsx_t0, sum_t0 = build_email_supplemented_workbook(rows, now=t0)
+    assert sum_t0["total_exported"] == 1
+    wb0 = load_workbook(io.BytesIO(xlsx_t0))
+    ws0 = wb0["Tai_khoan_bo_sung_Email"]
+    headers_row = [ws0.cell(row=4, column=c).value for c in range(1, ws0.max_column + 1)]
+    assert "Mật khẩu chuẩn LPS" not in headers_row
+    rem_col = headers_row.index("Số ngày Pro còn lại (tại ngày xuất)") + 1
+    status_col = headers_row.index("Trạng thái Pro (tại ngày xuất)") + 1
+    assert ws0.cell(row=5, column=rem_col).value == 330
+    assert ws0.cell(row=5, column=status_col).value == "Pro còn hạn"
+
+    # Xuất sau 30 ngày (T0 + 30d) -> phải tự trừ đúng còn 300 ngày!
+    xlsx_t30, _ = build_email_supplemented_workbook(rows, now=t0 + timedelta(days=30))
+    ws30 = load_workbook(io.BytesIO(xlsx_t30))["Tai_khoan_bo_sung_Email"]
+    assert ws30.cell(row=5, column=rem_col).value == 300
+
+    # Xuất sau 331 ngày -> quá hạn -> còn 0 ngày & Hết hạn Pro!
+    xlsx_exp, _ = build_email_supplemented_workbook(rows, now=t0 + timedelta(days=331))
+    ws_exp = load_workbook(io.BytesIO(xlsx_exp))["Tai_khoan_bo_sung_Email"]
+    assert ws_exp.cell(row=5, column=rem_col).value == 0
+    assert ws_exp.cell(row=5, column=status_col).value == "Hết hạn Pro"
+
+    # Test HTTP endpoint với include_passwords=1 -> có cột mật khẩu & ghi Audit Log
+    resp_pwd = client.get("/admin/api/reports/email-supplemented.xlsx?include_passwords=1", headers=headers)
+    assert resp_pwd.status_code == 200
+    ws_pwd = load_workbook(io.BytesIO(resp_pwd.data))["Tai_khoan_bo_sung_Email"]
+    h_pwd = [ws_pwd.cell(row=4, column=c).value for c in range(1, ws_pwd.max_column + 1)]
+    assert "Mật khẩu chuẩn LPS" in h_pwd
+    pwd_col = h_pwd.index("Mật khẩu chuẩn LPS") + 1
+    assert ws_pwd.cell(row=5, column=pwd_col).value == "Password123"
+    assert r_has["license_key"] == ws_pwd.cell(row=5, column=2).value
+
+    audits = client.get("/admin/api/audit?action=EXPORT_EMAIL_REPORT_WITH_PASSWORDS", headers=headers).get_json()["items"]
+    assert len(audits) == 1
+
+
+# ------------------------------------------------------------------
+# 9. Xóa / Sửa key, Gia hạn Pro & Xuất 1 file Excel 4 sheet
+# ------------------------------------------------------------------
+def test_delete_and_bulk_delete_licenses_with_synced_guard(v2_app):
+    db = v2_app.extensions["server_v2_db"]
+    client = v2_app.test_client()
+    headers = _admin_login(client)
+
+    created = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "mode": "legacy_key_only",
+            "customer_name": "Khách xóa test",
+            "duration": "Vĩnh viễn",
+            "pro_duration": "1 tháng",
+            "quantity": 3,
+        },
+    ).get_json()["items"]
+    k_normal, k_synced, k_bulk_synced = [x["license_key"] for x in created]
+
+    # Đánh dấu 2 key là SYNCED trên LPS
+    with db.transaction() as conn:
+        conn.execute("UPDATE licenses SET lps_sync_status = 'SYNCED' WHERE license_key IN (?, ?)", (k_synced, k_bulk_synced))
+
+    # 1. Xóa key thường -> 200 OK, ghi audit snapshot, giữ nguyên license_transactions
+    r_del = client.delete(f"/admin/api/licenses/{k_normal}", headers=headers)
+    assert r_del.status_code == 200
+    assert r_del.get_json()["deleted_key"] == k_normal
+    assert client.get(f"/admin/api/licenses/{k_normal}", headers=headers).status_code == 404
+    tx_after = client.get(f"/admin/api/licenses/{k_normal}/transactions", headers=headers)
+    assert tx_after.status_code == 200
+    assert len(tx_after.get_json()["transactions"]) == 1  # Vẫn giữ lịch sử mua mới
+
+    del_audits = client.get("/admin/api/audit?action=ADMIN_DELETE_LICENSE", headers=headers).get_json()["items"]
+    assert any(a["target_key"] == k_normal and a["details"]["snapshot"]["license_key"] == k_normal for a in del_audits)
+
+    # 2. Xóa key SYNCED không có force -> 409 requires_force
+    r_guard = client.delete(f"/admin/api/licenses/{k_synced}", headers=headers)
+    assert r_guard.status_code == 409
+    assert r_guard.get_json()["requires_force"] is True
+
+    # 3. Xóa key SYNCED có force=1 -> 200 OK
+    r_force = client.delete(f"/admin/api/licenses/{k_synced}?force=1", headers=headers)
+    assert r_force.status_code == 200
+
+    # 4. Bulk delete (1 key không tồn tại + 1 key SYNCED) khi force=False -> bỏ qua SYNCED
+    r_bulk1 = client.post(
+        "/admin/api/licenses/bulk-delete",
+        headers=headers,
+        json={"keys": [k_bulk_synced, "CBPR-NOTEXIST00000000"], "force": False},
+    )
+    assert r_bulk1.status_code == 200
+    b1 = r_bulk1.get_json()
+    assert b1["deleted_count"] == 0
+    assert b1["skipped_synced"] == [k_bulk_synced]
+    assert b1["not_found"] == ["CBPR-NOTEXIST00000000"]
+
+    # Bulk delete với force=True -> xóa thành công
+    r_bulk2 = client.post(
+        "/admin/api/licenses/bulk-delete",
+        headers=headers,
+        json={"keys": [k_bulk_synced], "force": True},
+    )
+    assert r_bulk2.status_code == 200
+    assert r_bulk2.get_json()["deleted_count"] == 1
+
+
+def test_pro_renewal_modes_and_transaction_history(v2_app):
+    client = v2_app.test_client()
+    headers = _admin_login(client)
+
+    # Tạo key chưa có Pro (Cơ bản)
+    it = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "customer_name": "Anh Minh Pro",
+            "email": "minh.pro@gmail.com",
+            "password": "Password123",
+            "duration": "Vĩnh viễn",
+            "pro_duration": "Không có",
+        },
+    ).get_json()["item"]
+    key = it["license_key"]
+    assert it["is_pro"] is False
+
+    # 1. Nâng cấp Pro lần đầu (+1 tháng = 30 ngày) -> event_type = PRO_UPGRADE
+    r1 = client.post(
+        f"/admin/api/licenses/{key}/renew-pro",
+        headers=headers,
+        json={"mode": "preset", "preset": "1 tháng", "calc_from": "auto", "amount_vnd": 200000, "note": "Lên Pro lần đầu"},
+    )
+    assert r1.status_code == 200
+    d1 = r1.get_json()
+    assert d1["item"]["is_pro"] is True
+    assert d1["item"]["pro_days_remaining"] == 30
+    assert d1["transaction"]["event_type"] == "PRO_UPGRADE"
+    assert d1["transaction"]["days_added"] == 30
+    assert d1["transaction"]["amount_vnd"] == 200000
+
+    # 2. Gia hạn tiếp +1 năm (auto cộng dồn từ hạn cũ 30 ngày -> ~395 ngày) -> PRO_RENEWAL
+    r2 = client.post(
+        f"/admin/api/licenses/{key}/renew-pro",
+        headers=headers,
+        json={"mode": "preset", "preset": "1 năm", "calc_from": "auto", "amount_vnd": 1500000, "note": "Gia hạn 1 năm"},
+    )
+    assert r2.status_code == 200
+    d2 = r2.get_json()
+    assert d2["item"]["pro_days_remaining"] == 395
+    assert d2["transaction"]["event_type"] == "PRO_RENEWAL"
+    assert d2["transaction"]["days_added"] == 365
+    assert d2["transaction"]["old_pro_expires_at"] == d1["item"]["pro_expires_at"]
+
+    # 3. Cộng số ngày tùy chỉnh (+15 ngày) tính từ hôm nay (calc_from=now -> 15 ngày)
+    r3 = client.post(
+        f"/admin/api/licenses/{key}/renew-pro",
+        headers=headers,
+        json={"mode": "add_days", "days": 15, "calc_from": "now", "note": "Reset 15d"},
+    )
+    assert r3.status_code == 200
+    assert r3.get_json()["item"]["pro_days_remaining"] == 15
+
+    # 4. Chọn ngày cụ thể
+    r4 = client.post(
+        f"/admin/api/licenses/{key}/renew-pro",
+        headers=headers,
+        json={"mode": "exact_date", "exact_date": "2028-12-31", "note": "Chốt cuối 2028"},
+    )
+    assert r4.status_code == 200
+    assert r4.get_json()["item"]["pro_expires_at"] == "2028-12-31 23:59:59"
+
+    # Kiểm tra lịch sử giao dịch của key (1 NEW_PURCHASE + 1 PRO_UPGRADE + 3 PRO_RENEWAL = 5)
+    det = client.get(f"/admin/api/licenses/{key}", headers=headers).get_json()
+    assert len(det["transactions"]) == 5
+    ev_types = [t["event_type"] for t in det["transactions"]]
+    assert ev_types.count("NEW_PURCHASE") == 1
+    assert ev_types.count("PRO_UPGRADE") == 1
+    assert ev_types.count("PRO_RENEWAL") == 3
+
+
+def test_unified_4sheet_excel_new_vs_renewal_and_customers(v2_app):
+    import io
+    from openpyxl import load_workbook
+
+    client = v2_app.test_client()
+    headers = _admin_login(client)
+
+    # Khách A: mua mới + gia hạn Pro 1 năm (1.500.000đ)
+    ka = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "customer_name": "Nguyễn Văn Gia Hạn",
+            "email": "giahan@gmail.com",
+            "password": "Password123",
+            "duration": "Vĩnh viễn",
+            "pro_duration": "1 tháng",
+            "amount_vnd": 500000,
+        },
+    ).get_json()["item"]["license_key"]
+    client.post(
+        f"/admin/api/licenses/{ka}/renew-pro",
+        headers=headers,
+        json={"mode": "preset", "preset": "1 năm", "amount_vnd": 1500000, "note": "Khách gia hạn năm 2"},
+    )
+
+    # Khách B: chỉ mua mới, không gia hạn
+    kb = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "customer_name": "Trần Thị Mua Mới",
+            "email": "muamoi@gmail.com",
+            "password": "Password123",
+            "duration": "Vĩnh viễn",
+            "pro_duration": "Không có",
+            "amount_vnd": 300000,
+        },
+    ).get_json()["item"]["license_key"]
+
+    resp = client.get("/admin/api/reports/monthly-keys.xlsx?year=ALL&source=ALL&event_type=ALL", headers=headers)
+    assert resp.status_code == 200
+    wb = load_workbook(io.BytesIO(resp.data))
+    assert wb.sheetnames == [
+        "Tong_hop_theo_thang",
+        "Chi_tiet_giao_dich",
+        "Chi_tiet_tung_key",
+        "Tong_hop_theo_khach",
+        "Gia_Hạn",
+    ]
+
+    # Sheet 1: Tong_hop_theo_thang -> tổng cộng có 2 mua mới, 1 gia hạn Pro, 3 tổng GD, doanh thu 2.300.000
+    ws1 = wb["Tong_hop_theo_thang"]
+    tot_vals = [ws1.cell(row=ws1.max_row, column=c).value for c in range(1, 12)]
+    assert tot_vals[0] == "TỔNG CỘNG"
+    assert tot_vals[1] == 2  # Key mua mới
+    assert tot_vals[6] == 1  # Lượt gia hạn Pro
+    assert tot_vals[9] == 3  # Tổng giao dịch
+    assert tot_vals[10] == 2300000  # Doanh thu
+
+    # Sheet 2: Chi_tiet_giao_dich -> 3 dòng dữ liệu (row 5..7): 2 Mua mới + 1 Gia hạn Pro
+    ws2 = wb["Chi_tiet_giao_dich"]
+    assert ws2.max_row == 7
+    ev_labels = [ws2.cell(row=r, column=4).value for r in range(5, 8)]
+    assert ev_labels.count("Mua mới") == 2
+    assert ev_labels.count("Gia hạn Pro") == 1
+
+    # Sheet 3: Chi_tiet_tung_key -> 2 key, phân biệt rõ "Đã gia hạn Pro (1 lần)" vs "Mua mới"
+    ws3 = wb["Chi_tiet_tung_key"]
+    assert ws3.max_row == 6
+    key_cls = {ws3.cell(row=r, column=2).value: ws3.cell(row=r, column=3).value for r in range(5, 7)}
+    assert key_cls[ka] == "Đã gia hạn Pro (1 lần)"
+    assert key_cls[kb] == "Mua mới"
+
+    # Sheet 4: Tong_hop_theo_khach -> 2 khách, phân biệt rõ "Có gia hạn Pro" vs "Chỉ mua mới"
+    ws4 = wb["Tong_hop_theo_khach"]
+    assert ws4.max_row == 6
+    cust_cls = {ws4.cell(row=r, column=3).value: ws4.cell(row=r, column=4).value for r in range(5, 7)}
+    assert cust_cls["giahan@gmail.com"] == "Có gia hạn Pro"
+    assert cust_cls["muamoi@gmail.com"] == "Chỉ mua mới"
+
+    # Sheet 5: Gia_Hạn -> CHỈ liệt kê khách đã gia hạn (Khách A), KHÔNG có Khách B; đủ 3 cột bắt buộc
+    ws5 = wb["Gia_Hạn"]
+    h5 = [ws5.cell(row=4, column=c).value for c in range(1, ws5.max_column + 1)]
+    assert "Ngày mua đầu tiên" in h5
+    assert "Ngày gia hạn" in h5
+    assert "Số ngày gia hạn" in h5
+    # Row 5 là bản gia hạn của Khách A, Row 6 là dòng TỔNG CỘNG (không có Khách B)
+    assert ws5.max_row == 6
+    col_email5 = h5.index("Email") + 1
+    col_key5 = h5.index("Mã Key") + 1
+    col_first_buy = h5.index("Ngày mua đầu tiên") + 1
+    col_renew_date = h5.index("Ngày gia hạn") + 1
+    col_renew_days = h5.index("Số ngày gia hạn") + 1
+    assert ws5.cell(row=5, column=col_email5).value == "giahan@gmail.com"
+    assert ws5.cell(row=5, column=col_key5).value == ka
+    assert bool(ws5.cell(row=5, column=col_first_buy).value)
+    assert bool(ws5.cell(row=5, column=col_renew_date).value)
+    assert ws5.cell(row=5, column=col_renew_days).value == 365
+    # Dòng tổng cộng
+    assert ws5.cell(row=6, column=2).value == "TỔNG CỘNG"
+    assert ws5.cell(row=6, column=col_renew_days).value == 365

@@ -46,8 +46,11 @@ DEFAULT_LPS_CUBASE_MAPPING = {
     "pro_tier_id": "25798913-814b-4ee8-b3c9-5ec31c4917ce",
 }
 
+VALID_LPS_REG_SCOPES = ("OFF", "SELECTED", "ALL")
+
 DEFAULT_LPS_REGISTRATION_POLICY = {
     "enabled": True,
+    "target_scope": "ALL",
     "require_verified_on_lps": True,
     "check_lps_live_on_verify": True,
     "lps_check_cache_minutes": 10,
