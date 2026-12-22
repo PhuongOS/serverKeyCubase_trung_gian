@@ -12,6 +12,13 @@ DT_FMT = "%Y-%m-%d %H:%M:%S"
 
 TARGET_SOFTWARE_TYPE = "Cubase PR"
 TARGET_KEY_PREFIX = "CBPR-"
+STUDIO_ONE_SOFTWARE_TYPE = "Studio One Pro"
+STUDIO_ONE_KEY_PREFIX = "SOPR-"
+SUPPORTED_PRODUCTS = {
+    TARGET_SOFTWARE_TYPE: TARGET_KEY_PREFIX,
+    STUDIO_ONE_SOFTWARE_TYPE: STUDIO_ONE_KEY_PREFIX,
+}
+PREFIX_TO_SOFTWARE = {prefix: sw for sw, prefix in SUPPORTED_PRODUCTS.items()}
 PERPETUAL_YEAR_THRESHOLD = 2100
 XOR_KEY = "plskey@lamphatstudio"
 
@@ -44,6 +51,13 @@ DEFAULT_LPS_CUBASE_MAPPING = {
     "software_child_id": "",
     "basic_tier_id": "4353cf3f-a06b-43b0-b456-e96efec58d6d",
     "pro_tier_id": "25798913-814b-4ee8-b3c9-5ec31c4917ce",
+}
+
+DEFAULT_LPS_STUDIO_ONE_MAPPING = {
+    "listing_id": "",
+    "software_child_id": "",
+    "basic_tier_id": "",
+    "pro_tier_id": "",
 }
 
 VALID_LPS_REG_SCOPES = ("OFF", "SELECTED", "ALL")

@@ -10,7 +10,13 @@ from typing import Any
 from flask import Blueprint, jsonify, request
 from werkzeug.security import generate_password_hash
 
-from .config import DEFAULT_LPS_REGISTRATION_POLICY, TARGET_KEY_PREFIX, TARGET_SOFTWARE_TYPE
+from .config import (
+    DEFAULT_LPS_REGISTRATION_POLICY,
+    STUDIO_ONE_KEY_PREFIX,
+    STUDIO_ONE_SOFTWARE_TYPE,
+    TARGET_KEY_PREFIX,
+    TARGET_SOFTWARE_TYPE,
+)
 from .db import Database, row_to_dict
 from .license_logic import (
     KEY_RE,
@@ -199,11 +205,38 @@ def resolve_lps_registration(
     return row, lps_reg, migration, live_res
 
 
+def _build_legacy_s1_data_dict(row: dict[str, Any], ent: dict[str, Any]) -> dict[str, Any]:
+    """Định dạng khối `data` tương thích 100% với /activate_license_s1 của server cũ."""
+    hw_info = row.get("legacy_hardware_info_json")
+    if isinstance(hw_info, str):
+        try:
+            hw_info = json.loads(hw_info)
+        except ValueError:
+            pass
+    return {
+        "key": row["license_key"],
+        "software_type": row.get("software_type") or STUDIO_ONE_SOFTWARE_TYPE,
+        "machine_id": row.get("legacy_machine_id"),
+        "hardware_id": row.get("legacy_hardware_id"),
+        "hardware_info": hw_info,
+        "activated": bool(row.get("activated")),
+        "activated_at": row.get("activated_at"),
+        "duration": row.get("duration"),
+        "expires_at": row.get("expires_at"),
+        "is_pro": ent["is_pro_active"],
+        "pro_duration": row.get("pro_duration"),
+        "pro_expires_at": row.get("pro_expires_at"),
+        "pro_days_remaining": ent["pro_days_remaining"],
+        "customer_name": row.get("customer_name") or "",
+        "created_at": row.get("created_at"),
+        "created_by": row.get("created_by"),
+    }
+
+
 def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | None = None) -> Blueprint:
     bp = Blueprint("legacy_api", __name__)
 
-    @bp.route("/verify_license", methods=["POST"])
-    def verify_license():
+    def _verify_license_core(expected_software: str, expected_prefix: str):
         data = request.get_json(silent=True) or {}
         key = normalize_key(data.get("key"))
         machine_id = data.get("machine_id")
@@ -213,6 +246,12 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
         if not key or not (machine_id or hardware_id or lps_device.get("lps_hwid_hash")):
             return legacy_response({"valid": False, "message": "Thiếu thông tin cần thiết"}, 400)
 
+        if not key.startswith(expected_prefix) or len(key) <= len(expected_prefix):
+            return legacy_response(
+                {"valid": False, "message": f"Key không hợp lệ (chỉ hỗ trợ {expected_prefix})"},
+                200,
+            )
+
         now = now_vn()
         now_s = fmt_vn(now)
         ip = _client_ip()
@@ -221,6 +260,12 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
             row = row_to_dict(conn.execute("SELECT * FROM licenses WHERE license_key = ?", (key,)).fetchone())
             if not row:
                 return legacy_response({"valid": False, "message": "Không tìm thấy license"}, 200)
+
+            if row.get("software_type") != expected_software:
+                return legacy_response(
+                    {"valid": False, "message": f"Key không thuộc sản phẩm {expected_software}"},
+                    200,
+                )
 
             if row.get("revoked"):
                 return legacy_response({"valid": False, "message": "License đã bị thu hồi"}, 200)
@@ -292,6 +337,7 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
             resp = {
                 "valid": True,
                 "message": "License hợp lệ",
+                "software_type": row.get("software_type") or expected_software,
                 "update_license": False,
                 "activated_at": row.get("activated_at"),
                 "duration": row.get("duration"),
@@ -311,8 +357,13 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
             }
             return legacy_response(resp, 200)
 
-    @bp.route("/activate_license", methods=["POST"])
-    def activate_license():
+    def _activate_license_core(
+        expected_software: str,
+        expected_prefix: str,
+        *,
+        include_legacy_data: bool = False,
+        audit_action: str = "ACTIVATE_LICENSE",
+    ):
         data = request.get_json(silent=True) or {}
         key = normalize_key(data.get("key"))
         machine_id = data.get("machine_id")
@@ -323,8 +374,11 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
         if not key or not (machine_id or hardware_id or lps_device.get("lps_hwid_hash")):
             return legacy_response({"success": False, "message": "Thiếu thông tin key hoặc machine_id"}, 400)
 
-        if not key.startswith(TARGET_KEY_PREFIX) or len(key) <= len(TARGET_KEY_PREFIX):
-            return legacy_response({"success": False, "message": f"Key không hợp lệ (chỉ hỗ trợ {TARGET_KEY_PREFIX})"}, 400)
+        if not key.startswith(expected_prefix) or len(key) <= len(expected_prefix):
+            return legacy_response(
+                {"success": False, "message": f"Key không hợp lệ (chỉ hỗ trợ {expected_prefix})"},
+                200,
+            )
 
         now = now_vn()
         now_s = fmt_vn(now)
@@ -333,21 +387,25 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
         with db.transaction() as conn:
             row = row_to_dict(conn.execute("SELECT * FROM licenses WHERE license_key = ?", (key,)).fetchone())
             if not row:
-                return legacy_response({"success": False, "message": "Key không hợp lệ"}, 400)
+                return legacy_response({"success": False, "message": "Key không hợp lệ"}, 200)
 
             if row.get("revoked"):
-                return legacy_response({"success": False, "message": "Key đã bị thu hồi"}, 403)
+                return legacy_response({"success": False, "message": "Key đã bị thu hồi"}, 200)
 
-            if row.get("software_type") != TARGET_SOFTWARE_TYPE:
-                return legacy_response({"success": False, "message": "Sản phẩm không còn được hỗ trợ trên máy chủ này"}, 400)
+            if row.get("software_type") != expected_software:
+                return legacy_response(
+                    {"success": False, "message": f"Key không thuộc sản phẩm {expected_software}"},
+                    200,
+                )
 
             ent = evaluate_entitlement(row, now=now)
             if ent["base_expired"]:
-                return legacy_response({"success": False, "expired": True, "message": "Key đã hết hạn"}, 400)
+                return legacy_response({"success": False, "expired": True, "message": "Key đã hết hạn"}, 200)
 
             already_bound = bool(row.get("activated")) and bool(
                 row.get("legacy_machine_id") or row.get("legacy_hardware_id") or row.get("lps_hwid_hash")
             )
+            reactivated_same_machine = False
             if already_bound:
                 matched, matched_by = match_device_ownership(
                     row,
@@ -357,7 +415,8 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
                     lps_fingerprint=lps_device.get("lps_fingerprint"),
                 )
                 if not matched:
-                    return legacy_response({"success": False, "message": "Key đã được kích hoạt trên máy khác"}, 400)
+                    return legacy_response({"success": False, "message": "Key đã được kích hoạt trên máy khác"}, 200)
+                reactivated_same_machine = True
                 row, _ = apply_safe_device_updates(
                     db,
                     conn,
@@ -407,10 +466,10 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
                 row = {**row, **updates}
                 db.log_audit(
                     actor="client",
-                    action="ACTIVATE_LICENSE",
+                    action=audit_action,
                     target_key=key,
                     ip_address=ip,
-                    details={"has_lps_device": bool(lps_device)},
+                    details={"software_type": expected_software, "has_lps_device": bool(lps_device)},
                     conn=conn,
                 )
 
@@ -418,27 +477,27 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
             row, lps_reg, migration, _ = resolve_lps_registration(
                 db, row, account_checker=account_checker, conn=conn, now_s=now_s, ip_address=ip
             )
-            return legacy_response(
-                {
-                    "success": True,
-                    "message": "Kích hoạt thành công",
-                    "expires_at": row.get("expires_at"),
-                    "activated_at": row.get("activated_at"),
-                    "duration": row.get("duration"),
-                    "is_pro": ent["is_pro_active"],
-                    "pro_duration": row.get("pro_duration"),
-                    "pro_expires_at": row.get("pro_expires_at"),
-                    "pro_days_remaining": ent["pro_days_remaining"],
-                    "server_time": now_s,
-                    "server_timezone": "UTC+7",
-                    "lps_registration": lps_reg,
-                    "migration": migration,
-                },
-                200,
-            )
+            payload: dict[str, Any] = {
+                "success": True,
+                "message": "Key đã được kích hoạt trước đó" if (include_legacy_data and reactivated_same_machine) else "Kích hoạt thành công",
+                "software_type": row.get("software_type") or expected_software,
+                "expires_at": row.get("expires_at"),
+                "activated_at": row.get("activated_at"),
+                "duration": row.get("duration"),
+                "is_pro": ent["is_pro_active"],
+                "pro_duration": row.get("pro_duration"),
+                "pro_expires_at": row.get("pro_expires_at"),
+                "pro_days_remaining": ent["pro_days_remaining"],
+                "server_time": now_s,
+                "server_timezone": "UTC+7",
+                "lps_registration": lps_reg,
+                "migration": migration,
+            }
+            if include_legacy_data:
+                payload["data"] = _build_legacy_s1_data_dict(row, ent)
+            return legacy_response(payload, 200)
 
-    @bp.route("/verify_pro_license", methods=["POST"])
-    def verify_pro_license():
+    def _verify_pro_license_core(expected_software: str | None = None, expected_prefix: str | None = None):
         data = request.get_json(silent=True) or {}
         key = normalize_key(data.get("key"))
         machine_id = data.get("machine_id")
@@ -448,6 +507,12 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
         if not key or not (machine_id or hardware_id or lps_device.get("lps_hwid_hash")):
             return legacy_response({"valid": False, "has_pro": False, "message": "Thiếu thông tin cần thiết"}, 400)
 
+        if expected_prefix and (not key.startswith(expected_prefix) or len(key) <= len(expected_prefix)):
+            return legacy_response(
+                {"valid": False, "has_pro": False, "message": f"Key không hợp lệ (chỉ hỗ trợ {expected_prefix})"},
+                200,
+            )
+
         now = now_vn()
         now_s = fmt_vn(now)
 
@@ -455,6 +520,12 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
             row = row_to_dict(conn.execute("SELECT * FROM licenses WHERE license_key = ?", (key,)).fetchone())
             if not row or row.get("revoked"):
                 return legacy_response({"valid": False, "has_pro": False, "message": "Không tìm thấy license"}, 200)
+
+            if expected_software and row.get("software_type") != expected_software:
+                return legacy_response(
+                    {"valid": False, "has_pro": False, "message": f"Key không thuộc sản phẩm {expected_software}"},
+                    200,
+                )
 
             matched, _ = match_device_ownership(
                 row,
@@ -479,6 +550,7 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
             return legacy_response(
                 {
                     "valid": True,
+                    "software_type": row.get("software_type"),
                     "has_pro": ent["is_pro_active"],
                     "is_pro": ent["is_pro_active"],
                     "pro_duration": row.get("pro_duration"),
@@ -491,6 +563,43 @@ def create_legacy_blueprint(db: Database, account_checker: LpsAccountChecker | N
                 },
                 200,
             )
+
+    @bp.route("/verify_license", methods=["POST"])
+    def verify_license():
+        return _verify_license_core(TARGET_SOFTWARE_TYPE, TARGET_KEY_PREFIX)
+
+    @bp.route("/activate_license", methods=["POST"])
+    def activate_license():
+        return _activate_license_core(
+            TARGET_SOFTWARE_TYPE,
+            TARGET_KEY_PREFIX,
+            include_legacy_data=False,
+            audit_action="ACTIVATE_LICENSE",
+        )
+
+    @bp.route("/verify_pro_license", methods=["POST"])
+    def verify_pro_license():
+        return _verify_pro_license_core(expected_software=None, expected_prefix=None)
+
+    # ------------------------------------------------------------------
+    # Studio One Pro (SOPR-) — Tương thích 100% Tool-StudioOne
+    # ------------------------------------------------------------------
+    @bp.route("/verify_license_s1", methods=["POST"])
+    def verify_license_s1():
+        return _verify_license_core(STUDIO_ONE_SOFTWARE_TYPE, STUDIO_ONE_KEY_PREFIX)
+
+    @bp.route("/activate_license_s1", methods=["POST"])
+    def activate_license_s1():
+        return _activate_license_core(
+            STUDIO_ONE_SOFTWARE_TYPE,
+            STUDIO_ONE_KEY_PREFIX,
+            include_legacy_data=True,
+            audit_action="ACTIVATE_LICENSE_S1",
+        )
+
+    @bp.route("/verify_pro_license_s1", methods=["POST"])
+    def verify_pro_license_s1():
+        return _verify_pro_license_core(STUDIO_ONE_SOFTWARE_TYPE, STUDIO_ONE_KEY_PREFIX)
 
     # ------------------------------------------------------------------
     # Tương thích trực tiếp cho app 2.0.28 – 2.0.35 (chuyen_doi_bp cũ)

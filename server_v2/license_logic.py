@@ -20,7 +20,10 @@ from .config import (
     DURATION_DAYS,
     LPS_HARDWARE_INFO_KEYS,
     PERPETUAL_YEAR_THRESHOLD,
+    PREFIX_TO_SOFTWARE,
+    SUPPORTED_PRODUCTS,
     TARGET_KEY_PREFIX,
+    TARGET_SOFTWARE_TYPE,
     VALID_LPS_REG_SCOPES,
     VN_TZ,
     XOR_KEY,
@@ -118,10 +121,31 @@ def compute_lps_hwid_hash(motherboard_uuid: str, cpu_id: str, primary_disk_seria
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def generate_cbpr_key(length: int = 16) -> str:
+def detect_software_from_key(key: Any) -> str | None:
+    norm = normalize_key(key)
+    for prefix, sw in PREFIX_TO_SOFTWARE.items():
+        if norm.startswith(prefix) and len(norm) > len(prefix):
+            return sw
+    return None
+
+
+def validate_key_prefix_for_software(key: Any, software_type: str) -> bool:
+    prefix = SUPPORTED_PRODUCTS.get(str(software_type or "").strip())
+    if not prefix:
+        return False
+    norm = normalize_key(key)
+    return norm.startswith(prefix) and len(norm) > len(prefix)
+
+
+def generate_license_key(software_type: str = TARGET_SOFTWARE_TYPE, length: int = 16) -> str:
+    prefix = SUPPORTED_PRODUCTS.get(str(software_type or "").strip(), TARGET_KEY_PREFIX)
     alphabet = string.ascii_uppercase + string.digits
     body = "".join(secrets.choice(alphabet) for _ in range(length))
-    return f"{TARGET_KEY_PREFIX}{body}"
+    return f"{prefix}{body}"
+
+
+def generate_cbpr_key(length: int = 16) -> str:
+    return generate_license_key(TARGET_SOFTWARE_TYPE, length=length)
 
 
 def calculate_base_expiry_from_duration(duration: str | None, start: datetime) -> tuple[datetime | None, bool]:

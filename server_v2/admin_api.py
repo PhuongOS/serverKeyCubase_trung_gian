@@ -19,7 +19,9 @@ from .backup_service import create_json_backup, list_backups
 from .config import (
     DEFAULT_LPS_CUBASE_MAPPING,
     DEFAULT_LPS_REGISTRATION_POLICY,
+    DEFAULT_LPS_STUDIO_ONE_MAPPING,
     DURATION_DAYS,
+    SUPPORTED_PRODUCTS,
     ServerConfig,
     TARGET_SOFTWARE_TYPE,
     VALID_LPS_REG_SCOPES,
@@ -38,7 +40,7 @@ from .license_logic import (
     compute_pro_days_remaining,
     evaluate_entitlement,
     fmt_vn,
-    generate_cbpr_key,
+    generate_license_key,
     get_license_reg_rule,
     is_valid_email,
     normalize_email,
@@ -46,6 +48,7 @@ from .license_logic import (
     normalize_lps_registration_policy,
     now_vn,
     parse_vn_datetime,
+    validate_key_prefix_for_software,
     validate_lps_password,
 )
 from .lps_sync import LpsAccountChecker, LpsAdminClient, downgrade_expired_pro, sync_licenses
@@ -303,6 +306,7 @@ def create_admin_api_blueprint(
 
         sync_counts: Counter[str] = Counter()
         source_counts: Counter[str] = Counter()
+        software_counts: Counter[str] = Counter()
         pro_counts: Counter[str] = Counter()
         activated = unactivated = revoked = 0
         has_email = email_verified = has_password = has_lps_device = has_lps_hw8 = 0
@@ -317,6 +321,7 @@ def create_admin_api_blueprint(
             sync_counts[r.get("lps_sync_status") or "PENDING_EMAIL"] += 1
             src = r.get("source_type") or "LEGACY_IMPORT"
             source_counts[src] += 1
+            software_counts[r.get("software_type") or TARGET_SOFTWARE_TYPE] += 1
             if src == "LEGACY_ISSUED":
                 legacy_issued_keys += 1
             if r.get("revoked"):
@@ -390,6 +395,7 @@ def create_admin_api_blueprint(
                 "has_lps_hwinfo": has_lps_hw8,
                 "sync_counts": dict(sync_counts),
                 "source_counts": dict(source_counts),
+                "software_counts": dict(software_counts),
                 "pro_counts": {
                     "active_dated": pro_counts["ACTIVE"],
                     "perpetual": pro_counts["PERPETUAL"],
@@ -421,6 +427,7 @@ def create_admin_api_blueprint(
         year = (request.args.get("year") or "ALL").strip()
         source = (request.args.get("source") or "ALL").strip()
         event_type = (request.args.get("event_type") or "ALL").strip().upper()
+        software_type = (request.args.get("software_type") or "ALL").strip()
         now = now_vn()
         with db.readonly() as conn:
             rows = [dict(r) for r in conn.execute("SELECT * FROM licenses").fetchall()]
@@ -436,6 +443,7 @@ def create_admin_api_blueprint(
             year=year,
             source_filter=source,
             event_type=event_type,
+            software_filter=software_type,
             now=now,
         )
         return jsonify({"ok": True, **data})
@@ -447,6 +455,7 @@ def create_admin_api_blueprint(
         month = (request.args.get("month") or "").strip()
         source = (request.args.get("source") or "ALL").strip()
         event_type = (request.args.get("event_type") or "ALL").strip().upper()
+        software_type = (request.args.get("software_type") or "ALL").strip()
         now = now_vn()
         with db.readonly() as conn:
             rows = [dict(r) for r in conn.execute("SELECT * FROM licenses").fetchall()]
@@ -463,6 +472,7 @@ def create_admin_api_blueprint(
             month=month or None,
             source_filter=source,
             event_type=event_type,
+            software_filter=software_type,
             now=now,
         )
         scope_tag = month or (year if year.upper() != "ALL" else "all")
@@ -476,6 +486,7 @@ def create_admin_api_blueprint(
                 "month": month,
                 "source": source,
                 "event_type": event_type,
+                "software_type": software_type,
                 "filename": filename,
             },
         )
@@ -491,6 +502,7 @@ def create_admin_api_blueprint(
     def export_email_supplemented_excel():
         verified_only = (request.args.get("verified_only") or "0").strip().lower() in ("1", "true", "yes")
         sync_status = (request.args.get("sync_status") or "ALL").strip().upper()
+        software_type = (request.args.get("software_type") or "ALL").strip()
         include_passwords = (request.args.get("include_passwords") or "0").strip().lower() in ("1", "true", "yes")
         now = now_vn()
         with db.readonly() as conn:
@@ -499,6 +511,7 @@ def create_admin_api_blueprint(
             rows,
             verified_only=verified_only,
             sync_status_filter=sync_status,
+            software_filter=software_type,
             include_passwords=include_passwords,
             now=now,
         )
@@ -510,6 +523,7 @@ def create_admin_api_blueprint(
             details={
                 "verified_only": verified_only,
                 "sync_status": sync_status,
+                "software_type": software_type,
                 "include_passwords": include_passwords,
                 "total_exported": summary["total_exported"],
                 "filename": filename,
@@ -626,6 +640,7 @@ def create_admin_api_blueprint(
         reg_policy = _get_reg_policy()
         q = (request.args.get("q") or "").strip().lower()
         flt = (request.args.get("filter") or "all").strip()
+        sw_filter = (request.args.get("software_type") or "ALL").strip()
         sort = (request.args.get("sort") or "updated_desc").strip()
         page = max(1, int(request.args.get("page") or 1))
         page_size = min(200, max(10, int(request.args.get("page_size") or 50)))
@@ -637,6 +652,8 @@ def create_admin_api_blueprint(
         items: list[dict[str, Any]] = []
         for r in rows:
             s = _serialize_license_summary(r, now, reg_policy=reg_policy)
+            if sw_filter and sw_filter.upper() != "ALL" and (s.get("software_type") or "").strip().lower() != sw_filter.lower():
+                continue
             if q:
                 hay = " ".join(
                     str(x or "").lower()
@@ -707,6 +724,10 @@ def create_admin_api_blueprint(
         data = request.get_json(silent=True) or {}
         mode = str(data.get("mode") or "standard").strip().lower()
         is_legacy_mode = mode == "legacy_key_only"
+        software_type = str(data.get("software_type") or TARGET_SOFTWARE_TYPE).strip()
+        if software_type not in SUPPORTED_PRODUCTS:
+            return jsonify({"ok": False, "message": f"Phần mềm không được hỗ trợ: {software_type}"}), 400
+        expected_prefix = SUPPORTED_PRODUCTS[software_type]
 
         customer_name = str(data.get("customer_name") or "").strip()
         email = None if is_legacy_mode else (normalize_email(data.get("email")) or None)
@@ -825,20 +846,20 @@ def create_admin_api_blueprint(
             for idx in range(quantity):
                 if quantity == 1 and data.get("license_key"):
                     key = normalize_key(data.get("license_key"))
-                    if not key.startswith("CBPR-"):
-                        return jsonify({"ok": False, "message": "Key phải bắt đầu bằng CBPR-"}), 400
+                    if not validate_key_prefix_for_software(key, software_type):
+                        return jsonify({"ok": False, "message": f"Key của {software_type} phải bắt đầu bằng {expected_prefix}"}), 400
                     if conn.execute("SELECT 1 FROM licenses WHERE license_key = ?", (key,)).fetchone():
                         return jsonify({"ok": False, "message": f"Key {key} đã tồn tại"}), 409
                 else:
-                    key = generate_cbpr_key()
+                    key = generate_license_key(software_type)
                     while conn.execute("SELECT 1 FROM licenses WHERE license_key = ?", (key,)).fetchone():
-                        key = generate_cbpr_key()
+                        key = generate_license_key(software_type)
 
                 item_name = f"{customer_name} #{idx + 1}" if (customer_name and quantity > 1) else customer_name
                 row_data: dict[str, Any] = {
                     "license_key": key,
                     "source_type": "LEGACY_ISSUED" if is_legacy_mode else "ADMIN_CREATED",
-                    "software_type": TARGET_SOFTWARE_TYPE,
+                    "software_type": software_type,
                     "created_by": session["admin_user"],
                     "created_at": now_s,
                     "customer_name": item_name,
@@ -967,6 +988,7 @@ def create_admin_api_blueprint(
                 created_from = str(flt.get("created_from") or "").strip()
                 created_to = str(flt.get("created_to") or "").strip()
                 src = str(flt.get("source_type") or "ALL").strip()
+                sw_flt = str(flt.get("software_type") or "ALL").strip()
                 only_without_email = bool(flt.get("only_without_email", True))
                 only_activated = bool(flt.get("only_activated", False))
                 only_pro = bool(flt.get("only_pro", False))
@@ -987,6 +1009,9 @@ def create_admin_api_blueprint(
                 if src and src != "ALL":
                     sql += " AND source_type = ?"
                     params.append(src)
+                if sw_flt and sw_flt.upper() != "ALL":
+                    sql += " AND software_type = ?"
+                    params.append(sw_flt)
                 if only_without_email:
                     sql += " AND (email IS NULL OR TRIM(email) = '') AND lps_sync_status NOT IN ('SYNCED', 'DOWNGRADED')"
                 if only_activated:
@@ -1809,6 +1834,7 @@ def create_admin_api_blueprint(
             {
                 "ok": True,
                 "lps_mapping": db.get_setting("lps_mapping", DEFAULT_LPS_CUBASE_MAPPING),
+                "lps_mapping_s1": db.get_setting("lps_mapping_s1", DEFAULT_LPS_STUDIO_ONE_MAPPING),
                 "lps_registration_policy": _get_reg_policy(),
                 "direct_register_policy": db.get_setting("direct_register_policy", {}),
                 "backup_policy": db.get_setting("backup_policy", {}),
@@ -1820,7 +1846,7 @@ def create_admin_api_blueprint(
     def put_settings():
         data = request.get_json(silent=True) or {}
         updated_keys = []
-        for k in ("lps_mapping", "lps_registration_policy", "direct_register_policy", "backup_policy"):
+        for k in ("lps_mapping", "lps_mapping_s1", "lps_registration_policy", "direct_register_policy", "backup_policy"):
             if k in data and isinstance(data[k], dict):
                 val = data[k]
                 if k == "lps_registration_policy":

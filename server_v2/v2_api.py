@@ -13,14 +13,14 @@ from typing import Any
 from flask import Blueprint, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from .config import TARGET_SOFTWARE_TYPE
+from .config import SUPPORTED_PRODUCTS, TARGET_SOFTWARE_TYPE
 from .db import Database, row_to_dict
 from .legacy_api import apply_safe_device_updates, match_device_ownership, resolve_lps_registration
 from .license_logic import (
     calculate_base_expiry_from_duration,
     evaluate_entitlement,
     fmt_vn,
-    generate_cbpr_key,
+    generate_license_key,
     is_valid_email,
     normalize_email,
     normalize_key,
@@ -248,6 +248,9 @@ def create_v2_blueprint(db: Database, account_checker: LpsAccountChecker | None 
         machine_id = str(data.get("machine_id") or "").strip() or None
         hardware_id = str(data.get("hardware_id") or "").strip() or None
         lps_device = sanitize_lps_device_payload(data)
+        software_type = str(data.get("software_type") or TARGET_SOFTWARE_TYPE).strip()
+        if software_type not in SUPPORTED_PRODUCTS:
+            return jsonify({"ok": False, "message": f"Sản phẩm không được hỗ trợ: {software_type}"}), 400
 
         if len(name) < 2:
             return jsonify({"ok": False, "message": "Họ tên cần ít nhất 2 ký tự"}), 400
@@ -285,10 +288,10 @@ def create_v2_blueprint(db: Database, account_checker: LpsAccountChecker | None 
                     409,
                 )
 
-            # Sinh key CBPR- duy nhất
-            new_key = generate_cbpr_key()
+            # Sinh key theo sản phẩm (CBPR- hoặc SOPR-) duy nhất
+            new_key = generate_license_key(software_type)
             while conn.execute("SELECT 1 FROM licenses WHERE license_key = ?", (new_key,)).fetchone():
-                new_key = generate_cbpr_key()
+                new_key = generate_license_key(software_type)
 
             duration = str(policy.get("default_base_duration") or "Vĩnh viễn")
             exp_dt, is_base_perpetual = calculate_base_expiry_from_duration(duration, now)
@@ -305,7 +308,7 @@ def create_v2_blueprint(db: Database, account_checker: LpsAccountChecker | None 
             row_data: dict[str, Any] = {
                 "license_key": new_key,
                 "source_type": "DIRECT_REGISTER",
-                "software_type": TARGET_SOFTWARE_TYPE,
+                "software_type": software_type,
                 "created_by": "self_register",
                 "created_at": now_s,
                 "customer_name": name,

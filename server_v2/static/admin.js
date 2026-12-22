@@ -13,6 +13,7 @@
     importFile: null,
     licQuery: "",
     licFilter: "all",
+    licSoftware: "ALL",
     licPage: 1,
     licTotalPages: 1,
     selectedKeys: new Set(),
@@ -91,6 +92,13 @@
     };
     const [label, cls] = map[status] || [status || "—", ""];
     return `<span class="badge ${cls}">${esc(label)}</span>`;
+  }
+
+  function productBadge(softwareType) {
+    if (softwareType === "Studio One Pro") {
+      return `<span class="badge badge-purple">Studio One Pro</span>`;
+    }
+    return `<span class="badge badge-blue">${esc(softwareType || "Cubase PR")}</span>`;
   }
 
   function proBadge(item) {
@@ -206,7 +214,7 @@
   const TAB_TITLES = {
     overview: "Tổng quan hệ thống",
     import: "Import Database JSON Backup",
-    licenses: "Quản lý Khách hàng & Key Cubase PR",
+    licenses: "Quản lý Khách hàng & Key Bản quyền",
     lps: "Đồng bộ LPS Center & Cấu hình",
     backups: "Sao lưu JSON hằng ngày & Nhật ký",
   };
@@ -395,12 +403,14 @@
   const ckExpirySync = bindKeyExpirySync("ck");
 
   function buildCustomerMessage(item) {
+    const sw = item.software_type || "Cubase PR";
+    const appLabel = sw === "Studio One Pro" ? "Tool Studio One Pro" : "LPS LiveVocal (Cubase PR)";
     const proLine = item.is_pro
       ? `Gói Pro: ${item.pro_duration || "Có"} ${item.pro_expires_at && !item.is_pro_perpetual ? `(hạn ${item.pro_expires_at.slice(0, 10)})` : ""}`.trim()
-      : "Gói: Bản nền Cubase PR";
+      : `Gói: Bản nền ${sw}`;
     const lines = [
       item.customer_name ? `Xin chào ${item.customer_name},` : "Xin chào anh/chị,",
-      "Gửi anh/chị mã bản quyền LPS LiveVocal (Cubase PR):",
+      `Gửi anh/chị mã bản quyền ${appLabel}:`,
       `Key: ${item.license_key}`,
       `Bản nền: ${item.duration || "Vĩnh viễn"} · ${proLine}`,
       "Anh/chị nhập mã này vào phần mềm để kích hoạt sử dụng nhé!",
@@ -416,9 +426,10 @@
       const msg = buildCustomerMessage(it);
       box.innerHTML = `
         <div class="key-result-hero">
-          <div class="small muted">Mã bản quyền Cubase PR vừa tạo (${esc(it.customer_name || "Chưa ghi tên")})</div>
+          <div class="small muted">Mã bản quyền ${esc(it.software_type || "Cubase PR")} vừa tạo (${esc(it.customer_name || "Chưa ghi tên")})</div>
           <div class="key-result-code mono mt-1">${esc(it.license_key)}</div>
           <div class="btn-row mt-2">
+            ${productBadge(it.software_type)}
             <span class="badge">${esc(it.duration || "Vĩnh viễn")}</span>
             ${proBadge(it)}
             ${it.email ? `<span class="badge badge-teal">${esc(it.email)}</span>` : '<span class="badge badge-amber">Chưa Email · Chờ kích hoạt</span>'}
@@ -443,17 +454,18 @@
       });
     } else {
       const allKeysText = items.map((x) => x.license_key).join("\n");
+      const batchSw = items[0]?.software_type === "Studio One Pro" ? "sopr" : "cbpr";
       const csvRows = [
-        ["license_key", "customer_name", "duration", "pro_duration", "pro_expires_at", "require_lps_registration"].join(","),
+        ["license_key", "software_type", "customer_name", "duration", "pro_duration", "pro_expires_at", "require_lps_registration"].join(","),
         ...items.map((x) =>
-          [x.license_key, x.customer_name || "", x.duration || "", x.pro_duration || "", x.pro_expires_at || "", x.require_lps_registration ? "1" : "0"]
+          [x.license_key, x.software_type || "Cubase PR", x.customer_name || "", x.duration || "", x.pro_duration || "", x.pro_expires_at || "", x.require_lps_registration ? "1" : "0"]
             .map((v) => `"${String(v).replace(/"/g, '""')}"`)
             .join(",")
         ),
       ].join("\n");
       box.innerHTML = `
         <div class="btn-row mb-2" style="justify-content:space-between">
-          <strong>Đã tạo thành công ${items.length} key mới</strong>
+          <strong>Đã tạo thành công ${items.length} key mới (${esc(items[0]?.software_type || "Cubase PR")})</strong>
           <div class="btn-row">
             <button type="button" class="btn btn-primary btn-sm" id="ck-btn-copy-all">Copy tất cả (${items.length})</button>
             <button type="button" class="btn btn-secondary btn-sm" id="ck-btn-dl-csv">Tải CSV</button>
@@ -469,7 +481,7 @@
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `cbpr_keys_${Date.now()}.csv`;
+        a.download = `${batchSw}_keys_${Date.now()}.csv`;
         a.click();
         URL.revokeObjectURL(url);
       });
@@ -514,8 +526,11 @@
     const ready = s.sync_counts.READY_TO_SYNC || 0;
     const errors = (s.sync_counts.ERROR || 0) + (s.sync_counts.SYNCING || 0) + (s.sync_counts.DOWNGRADING || 0);
 
+    const swCounts = s.software_counts || {};
+    const cbCount = swCounts["Cubase PR"] || 0;
+    const s1Count = swCounts["Studio One Pro"] || 0;
     const kpis = [
-      { label: "Tổng key Cubase PR", val: s.total_keys, sub: `Kích hoạt: ${s.activated_keys} · Chưa KH: ${s.unactivated_keys}` },
+      { label: "Tổng key bản quyền", val: s.total_keys, sub: `Cubase PR: ${cbCount} · Studio One: ${s1Count} · Đã KH: ${s.activated_keys}` },
       { label: "Đã có Email", val: s.has_email, sub: `Còn thiếu: ${s.missing_email} · Có MK LPS: ${s.has_password}` },
       { label: "Đã thu thập HWID LPS", val: s.has_lps_device, sub: `Đủ 8 trường hardwareInfo: ${s.has_lps_hwinfo}` },
       { label: "Sẵn sàng đồng bộ LPS", val: ready, sub: `Lỗi / kẹt cần kiểm tra: ${errors}` },
@@ -558,13 +573,15 @@
   }
 
   async function loadMonthlyStats() {
+    const swSel = $("monthly-software-select");
     const yearSel = $("monthly-year-select");
     const srcSel = $("monthly-source-select");
     const evSel = $("monthly-event-select");
+    const curSw = (swSel && swSel.value) || "ALL";
     const curYear = yearSel.value || "ALL";
     const curSrc = srcSel.value || "ALL";
     const curEv = (evSel && evSel.value) || "ALL";
-    const r = await api(`/stats/monthly?year=${encodeURIComponent(curYear)}&source=${encodeURIComponent(curSrc)}&event_type=${encodeURIComponent(curEv)}`);
+    const r = await api(`/stats/monthly?year=${encodeURIComponent(curYear)}&source=${encodeURIComponent(curSrc)}&event_type=${encodeURIComponent(curEv)}&software_type=${encodeURIComponent(curSw)}`);
 
     // Cập nhật danh sách năm nếu thay đổi
     const years = r.available_years || [];
@@ -615,7 +632,7 @@
           <td class="num mono">${m.activated}</td>
           <td class="num mono">${m.has_email}</td>
           <td>
-            <a class="btn btn-secondary btn-xs" href="/admin/api/reports/monthly-keys.xlsx?month=${encodeURIComponent(m.month)}&source=${encodeURIComponent(curSrc)}&event_type=${encodeURIComponent(curEv)}">Excel 5 sheet</a>
+            <a class="btn btn-secondary btn-xs" href="/admin/api/reports/monthly-keys.xlsx?month=${encodeURIComponent(m.month)}&source=${encodeURIComponent(curSrc)}&event_type=${encodeURIComponent(curEv)}&software_type=${encodeURIComponent(curSw)}">Excel 5 sheet</a>
           </td>
         </tr>`
           )
@@ -623,6 +640,9 @@
       : `<tr><td colspan="12" class="muted" style="text-align:center;padding:20px">Không có dữ liệu theo bộ lọc đã chọn.</td></tr>`;
   }
 
+  if ($("monthly-software-select")) {
+    $("monthly-software-select").addEventListener("change", () => loadMonthlyStats().catch((e) => toast(e.message, "err")));
+  }
   $("monthly-year-select").addEventListener("change", () => loadMonthlyStats().catch((e) => toast(e.message, "err")));
   $("monthly-source-select").addEventListener("change", () => loadMonthlyStats().catch((e) => toast(e.message, "err")));
   if ($("monthly-event-select")) {
@@ -630,10 +650,11 @@
   }
 
   function triggerUnifiedExcelExport(opts = {}) {
+    const sw = opts.software_type ?? ($("monthly-software-select")?.value || "ALL");
     const y = opts.year ?? ($("monthly-year-select")?.value || "ALL");
     const s = opts.source ?? ($("monthly-source-select")?.value || "ALL");
     const ev = opts.event_type ?? ($("monthly-event-select")?.value || "ALL");
-    const qs = new URLSearchParams({ year: y, source: s, event_type: ev });
+    const qs = new URLSearchParams({ year: y, source: s, event_type: ev, software_type: sw });
     if (opts.month) qs.set("month", opts.month);
     window.location.href = `/admin/api/reports/monthly-keys.xlsx?${qs}`;
     toast("Đang tạo & tải file Excel tổng hợp (5 sheet)...");
@@ -641,7 +662,7 @@
 
   $("btn-export-monthly-xlsx").addEventListener("click", () => triggerUnifiedExcelExport());
   if ($("btn-lic-export-all")) {
-    $("btn-lic-export-all").addEventListener("click", () => triggerUnifiedExcelExport({ year: "ALL", source: "ALL", event_type: "ALL" }));
+    $("btn-lic-export-all").addEventListener("click", () => triggerUnifiedExcelExport({ year: "ALL", source: "ALL", event_type: "ALL", software_type: state.licSoftware || "ALL" }));
   }
 
   // ---------------- TAB 2: Import JSON ----------------
@@ -681,6 +702,7 @@
     try {
       $("btn-import-preview").disabled = true;
       const r = await api("/import/preview", { method: "POST", body: fd });
+      const prodText = Object.entries(r.product_breakdown || {}).map(([k, v]) => `${k}: ${v}`).join(", ") || "Không có";
       const otherText = Object.entries(r.other_product_breakdown || {}).map(([k, v]) => `${k}: ${v}`).join(", ") || "Không có";
       const warnsHtml = (r.warnings_sample || []).length
         ? `<div class="mt-2"><strong>Cảnh báo dữ liệu (${r.warning_count}):</strong><ul class="small muted">${r.warnings_sample.slice(0, 10).map((w) => `<li><code>${esc(w.key)}</code> (${esc(w.customer_name)}): ${esc(w.warnings.join("; "))}</li>`).join("")}</ul></div>`
@@ -688,7 +710,7 @@
       $("import-preview-box").innerHTML = `
         <div class="kpi-grid">
           <div class="kpi-card"><div class="kpi-label">Tổng quét</div><div class="kpi-value">${r.total_scanned}</div></div>
-          <div class="kpi-card"><div class="kpi-label">Cubase PR thêm mới</div><div class="kpi-value" style="color:var(--accent)">${r.new_count}</div></div>
+          <div class="kpi-card"><div class="kpi-label">Key hỗ trợ thêm mới</div><div class="kpi-value" style="color:var(--accent)">${r.new_count}</div><div class="kpi-sub">${esc(prodText)}</div></div>
           <div class="kpi-card"><div class="kpi-label">Trùng (bỏ qua)</div><div class="kpi-value">${r.duplicate_in_db_count + r.duplicate_in_file_count}</div></div>
           <div class="kpi-card"><div class="kpi-label">Bỏ qua SP khác</div><div class="kpi-value">${r.other_product_skipped}</div><div class="kpi-sub">${esc(otherText)}</div></div>
         </div>
@@ -812,6 +834,7 @@
             only_not_targeted: $("cp-only-not-targeted").checked,
             only_activated: $("cp-only-activated").checked,
             only_pro: $("cp-only-pro").checked,
+            software_type: $("cp-software")?.value || "ALL",
             source_type: $("cp-source").value,
             order_by: $("cp-order").value,
             limit: n,
@@ -937,6 +960,14 @@
     }, 220);
   });
 
+  if ($("lic-software-filter")) {
+    $("lic-software-filter").addEventListener("change", () => {
+      state.licSoftware = $("lic-software-filter").value || "ALL";
+      state.licPage = 1;
+      loadLicenses();
+    });
+  }
+
   $("lic-filter-bar").addEventListener("click", (e) => {
     const btn = e.target.closest(".chip");
     if (!btn) return;
@@ -1061,6 +1092,7 @@
     const params = new URLSearchParams({
       q: state.licQuery,
       filter: state.licFilter,
+      software_type: state.licSoftware || "ALL",
       page: String(state.licPage),
       page_size: "50",
     });
@@ -1104,7 +1136,7 @@
             <td onclick="event.stopPropagation()"><input type="checkbox" class="lic-row-check" value="${esc(it.license_key)}" ${checked} /></td>
             <td>
               <div class="mono"><strong>${esc(it.license_key)}</strong></div>
-              <div class="small muted">${esc(srcLabel[it.source_type] || it.source_type)}${it.has_password ? " · Có MK" : ""}</div>
+              <div class="small muted mt-1">${productBadge(it.software_type)} ${esc(srcLabel[it.source_type] || it.source_type)}${it.has_password ? " · Có MK" : ""}</div>
             </td>
             <td>
               <div>${esc(it.customer_name || "—")}</div>
@@ -1176,7 +1208,7 @@
     try {
       const r = await api(`/licenses/${encodeURIComponent(key)}`);
       const it = r.item;
-      $("drawer-subtitle").textContent = `${it.customer_name || "Chưa có tên"} · ${it.email || "Chưa có email"}`;
+      $("drawer-subtitle").textContent = `${it.software_type || "Cubase PR"} · ${it.customer_name || "Chưa có tên"} · ${it.email || "Chưa có email"}`;
 
       const hw8 = it.lps_hardware_info && typeof it.lps_hardware_info === "object"
         ? Object.entries(it.lps_hardware_info)
@@ -1217,6 +1249,7 @@
         <div class="detail-section">
           <div class="btn-row" style="justify-content:space-between">
             <div class="btn-row">
+              ${productBadge(it.software_type)}
               ${proBadge(it)}
               ${syncBadge(it.lps_sync_status)}
               ${it.has_lps_account ? '<span class="badge badge-teal">Đã có TK LPS</span>' : '<span class="badge badge-amber">Chưa có TK LPS</span>'}
@@ -1573,6 +1606,7 @@
     const isLegacy = state.createModalMode === "legacy_key_only";
     const payload = {
       mode: isLegacy ? "legacy_key_only" : "standard",
+      software_type: $("ck-software")?.value || "Cubase PR",
       customer_name: $("ck-name").value.trim(),
       email: isLegacy ? "" : $("ck-email").value.trim(),
       password: isLegacy ? "" : $("ck-password").value,
@@ -1630,6 +1664,12 @@
     $("set-child-id").value = m.software_child_id || "";
     $("set-basic-tier").value = m.basic_tier_id || "";
     $("set-pro-tier").value = m.pro_tier_id || "";
+
+    const ms1 = cfg.lps_mapping_s1 || {};
+    if ($("set-s1-listing-id")) $("set-s1-listing-id").value = ms1.listing_id || "";
+    if ($("set-s1-child-id")) $("set-s1-child-id").value = ms1.software_child_id || "";
+    if ($("set-s1-basic-tier")) $("set-s1-basic-tier").value = ms1.basic_tier_id || "";
+    if ($("set-s1-pro-tier")) $("set-s1-pro-tier").value = ms1.pro_tier_id || "";
 
     const reg = cfg.direct_register_policy || {};
     $("set-reg-duration").value = reg.default_base_duration || "Vĩnh viễn";
@@ -1746,6 +1786,12 @@
             basic_tier_id: $("set-basic-tier").value.trim(),
             pro_tier_id: $("set-pro-tier").value.trim(),
           },
+          lps_mapping_s1: {
+            listing_id: ($("set-s1-listing-id")?.value || "").trim(),
+            software_child_id: ($("set-s1-child-id")?.value || "").trim(),
+            basic_tier_id: ($("set-s1-basic-tier")?.value || "").trim(),
+            pro_tier_id: ($("set-s1-pro-tier")?.value || "").trim(),
+          },
           direct_register_policy: {
             default_base_duration: $("set-reg-duration").value,
             default_pro_trial_days: Number($("set-reg-pro-days").value || 0),
@@ -1769,6 +1815,7 @@
     const flt = {
       created_from: $("bulk-created-from").value.trim(),
       created_to: $("bulk-created-to").value.trim(),
+      software_type: $("bulk-software")?.value || "ALL",
       source_type: $("bulk-source").value,
       order_by: $("bulk-order-by").value,
       limit: Number($("bulk-limit").value || 0),

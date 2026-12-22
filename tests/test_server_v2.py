@@ -121,13 +121,17 @@ def _sample_firebase_backup() -> dict:
         "active_s1": {
             "admin": {
                 "s1": {
-                    "key": "S1PR-SKIP111122223333",
+                    "key": "SOPR-1111222233334444",
                     "software_type": "Studio One Pro",
-                    "customer_name": "Khách S1 Bỏ Qua",
+                    "customer_name": "Khách Studio One Pro",
                     "activated": True,
+                    "activated_at": "2026-01-01 10:00:00",
                     "duration": "Vĩnh viễn",
                     "expires_at": perp_exp,
                     "is_pro": True,
+                    "pro_duration": "1 năm",
+                    "pro_expires_at": pro_active_exp,
+                    "machine_id": "031b021c040d05381706350700080009",
                 }
             }
         },
@@ -176,16 +180,17 @@ def test_importer_filters_cubase_pr_and_never_overwrites_existing(v2_app):
     db = v2_app.extensions["server_v2_db"]
     sample = _sample_firebase_backup()
 
-    # Dry-run preview
+    # Dry-run preview (hỗ trợ Cubase PR + Studio One Pro; bỏ qua MacOS + Reaper)
     preview = analyze_import(db, sample, mode="insert_only")
-    assert preview["new_count"] == 4
-    assert preview["other_product_skipped"] == 3  # 1 MacOS + 1 S1 + 1 Reaper
+    assert preview["new_count"] == 5
+    assert preview["product_breakdown"] == {"Cubase PR": 4, "Studio One Pro": 1}
+    assert preview["other_product_skipped"] == 2  # 1 MacOS + 1 Reaper
     assert preview["duplicate_in_db_count"] == 0
 
     # Import lần 1
     res1 = execute_import(db, sample, filename="backup1.json", mode="insert_only")
-    assert res1["inserted_count"] == 4
-    assert res1["other_product_skipped"] == 3
+    assert res1["inserted_count"] == 5
+    assert res1["other_product_skipped"] == 2
 
     # Mô phỏng khách bổ sung email, password chuẩn LPS & mã máy LPS cho key k1
     with db.transaction() as conn:
@@ -201,7 +206,7 @@ def test_importer_filters_cubase_pr_and_never_overwrites_existing(v2_app):
     # Import lại CÙNG file lần 2 (cả 2 chế độ) -> không trùng, không ghi đè email/password/LPS
     res2 = execute_import(db, sample, filename="backup2.json", mode="insert_only")
     assert res2["inserted_count"] == 0
-    assert res2["duplicate_skipped"] == 4
+    assert res2["duplicate_skipped"] == 5
 
     # Thêm 1 trường gốc hardware_id vào sample cho k2, chạy fill_missing -> chỉ lấp trường thiếu ở k2, không đụng k1
     sample["active"]["admin"]["k2"]["hardware_id"] = "NEW-LEGACY-HWID-2"
@@ -228,24 +233,27 @@ def test_importer_real_661_backup_and_entitlement_parity(v2_app):
 
     fixed_now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=VN_TZ)
     res = execute_import(db, real_data, filename="pls-key-default-rtdb-export.json", mode="insert_only", now=fixed_now)
-    assert res["inserted_count"] == 633
-    assert res["other_product_skipped"] == 28  # 2 MacOS + 21 S1 + 5 Reaper
+    assert res["inserted_count"] == 654  # 633 Cubase PR + 21 Studio One Pro
+    assert res["product_breakdown"] == {"Cubase PR": 633, "Studio One Pro": 21}
+    assert res["other_product_skipped"] == 7  # 2 MacOS + 5 Reaper
 
     # Re-import không thêm key nào
     res2 = execute_import(db, real_data, filename="pls-key-default-rtdb-export.json", mode="insert_only", now=fixed_now)
     assert res2["inserted_count"] == 0
-    assert res2["duplicate_skipped"] == 633
+    assert res2["duplicate_skipped"] == 654
 
-    # So sánh từng key Cubase PR với chuyen_doi.quyen() gốc
+    # So sánh từng key Cubase PR & Studio One Pro với chuyen_doi.quyen() gốc
     raw_by_key = {}
     for _, _, _, rec in chuyen_doi.cac_key(real_data):
-        if rec.get("software_type") == "Cubase PR":
+        if rec.get("software_type") in ("Cubase PR", "Studio One Pro"):
             raw_by_key[rec["key"].strip().upper()] = rec
 
     with db.readonly() as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM licenses").fetchall()]
 
-    assert len(rows) == 633
+    assert len(rows) == 654
+    assert sum(1 for r in rows if r["software_type"] == "Cubase PR") == 633
+    assert sum(1 for r in rows if r["software_type"] == "Studio One Pro") == 21
     mismatches = []
     for row in rows:
         k = row["license_key"]
@@ -352,22 +360,23 @@ def test_legacy_activate_and_verify_pro(v2_app):
     assert body["expires_at"] is not None
     assert body["is_pro"] is True
 
-    # Máy khác kích hoạt cùng key -> 400 từ chối
+    # Máy khác kích hoạt cùng key -> HTTP 200 kèm success=False (tránh client báo sai là lỗi kết nối mạng)
     r_other = client.post(
         "/activate_license",
         headers={"X-Plain-Json": "1"},
         json={"key": "CBPR-EEEE5555FFFF6666", "machine_id": "OTHER-PC-MID"},
     )
-    assert r_other.status_code == 400
+    assert r_other.status_code == 200
     assert r_other.get_json()["success"] is False
 
-    # Key MacOS không còn hỗ trợ -> 400
+    # Key MacOS không còn hỗ trợ -> HTTP 200 kèm success=False
     r_mac = client.post(
         "/activate_license",
         headers={"X-Plain-Json": "1"},
         json={"key": "CBMAC-SKIP000011112222", "machine_id": "MAC-1"},
     )
-    assert r_mac.status_code == 400
+    assert r_mac.status_code == 200
+    assert r_mac.get_json()["success"] is False
 
     # /verify_pro_license trên key có Pro đã hết hạn -> has_pro=False và cập nhật DB
     r_pro = client.post(
@@ -576,7 +585,7 @@ def test_admin_security_reveal_password_and_daily_backup(v2_app):
         content_type="multipart/form-data",
     )
     assert r_imp.status_code == 200
-    assert r_imp.get_json()["inserted_count"] == 4
+    assert r_imp.get_json()["inserted_count"] == 5
 
     # Tạo key mới có password chuẩn LPS từ Admin GUI
     r_create = client.post(
@@ -1478,3 +1487,249 @@ def test_unified_4sheet_excel_new_vs_renewal_and_customers(v2_app):
     # Dòng tổng cộng
     assert ws5.cell(row=6, column=2).value == "TỔNG CỘNG"
     assert ws5.cell(row=6, column=col_renew_days).value == 365
+
+
+# ------------------------------------------------------------------
+# 10. Hỗ trợ Studio One Pro (SOPR-): APIs, Isolation, Admin, LPS Guard, Excel
+# ------------------------------------------------------------------
+def test_studio_one_activation_verify_and_cross_product_isolation(v2_app):
+    db = v2_app.extensions["server_v2_db"]
+    execute_import(db, _sample_firebase_backup())
+    client = v2_app.test_client()
+    headers = _admin_login(client)
+
+    # 1. Admin cấp key Studio One Pro dạng cũ (prefix SOPR-)
+    r_s1 = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "mode": "legacy_key_only",
+            "software_type": "Studio One Pro",
+            "customer_name": "Khách S1 Mới",
+            "duration": "1 năm",
+            "pro_duration": "1 tháng",
+        },
+    )
+    assert r_s1.status_code == 201
+    s1_item = r_s1.get_json()["item"]
+    s1_key = s1_item["license_key"]
+    assert s1_key.startswith("SOPR-")
+    assert s1_item["software_type"] == "Studio One Pro"
+    assert s1_item["activated"] is False
+
+    # Sai prefix thủ công so với software_type -> 400
+    r_bad_prefix = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "software_type": "Studio One Pro",
+            "license_key": "CBPR-WRONGPREFIX1234",
+            "customer_name": "Sai Prefix",
+        },
+    )
+    assert r_bad_prefix.status_code == 400
+
+    # 2. Kích hoạt /activate_license_s1 mặc định trả XOR + cấu trúc legacy có trường `data`
+    s1_mid = "031b021c040d05381706350700080009"
+    r_act = client.post(
+        "/activate_license_s1",
+        json={"key": s1_key, "machine_id": s1_mid},
+    )
+    assert r_act.status_code == 200
+    assert "text/plain" in r_act.headers["Content-Type"]
+    act_body = json.loads(xor_decrypt(r_act.get_data(as_text=True)))
+    assert act_body["success"] is True
+    assert act_body["software_type"] == "Studio One Pro"
+    assert isinstance(act_body["data"], dict)
+    assert act_body["data"]["key"] == s1_key
+    assert act_body["data"]["machine_id"] == s1_mid
+    assert act_body["data"]["activated"] is True
+    assert act_body["data"]["is_pro"] is True
+    assert act_body["expires_at"] is not None
+
+    # 3. Kích hoạt lại cùng máy (không phân biệt hoa/thường hex) -> thành công
+    r_react = client.post(
+        "/activate_license_s1",
+        headers={"X-Plain-Json": "1"},
+        json={"key": s1_key, "machine_id": s1_mid.upper()},
+    )
+    assert r_react.status_code == 200
+    assert r_react.get_json()["success"] is True
+
+    # 4. Máy khác kích hoạt cùng key S1 -> HTTP 200 kèm success=False
+    r_other = client.post(
+        "/activate_license_s1",
+        headers={"X-Plain-Json": "1"},
+        json={"key": s1_key, "machine_id": "ffffffffffffffffffffffffffffffff"},
+    )
+    assert r_other.status_code == 200
+    assert r_other.get_json()["success"] is False
+
+    # 5. /verify_license_s1 & /verify_pro_license_s1 hợp lệ
+    r_ver = client.post(
+        "/verify_license_s1",
+        headers={"X-Plain-Json": "1"},
+        json={"key": s1_key, "machine_id": s1_mid},
+    )
+    assert r_ver.status_code == 200
+    ver = r_ver.get_json()
+    assert ver["valid"] is True
+    assert ver["software_type"] == "Studio One Pro"
+    assert ver["is_pro"] is True
+    assert 29 <= ver["pro_days_remaining"] <= 31
+
+    r_pro_s1 = client.post(
+        "/verify_pro_license_s1",
+        headers={"X-Plain-Json": "1"},
+        json={"key": s1_key, "machine_id": s1_mid},
+    )
+    assert r_pro_s1.status_code == 200
+    assert r_pro_s1.get_json()["has_pro"] is True
+
+    # /verify_pro_license chung cũng hỗ trợ key SOPR-
+    r_pro_common = client.post(
+        "/verify_pro_license",
+        headers={"X-Plain-Json": "1"},
+        json={"key": s1_key, "machine_id": s1_mid},
+    )
+    assert r_pro_common.status_code == 200
+    assert r_pro_common.get_json()["has_pro"] is True
+
+    # 6. Tách biệt sản phẩm nghiêm ngặt (Cross-Product Isolation)
+    # 6a. Key Cubase PR gửi vào *_s1 -> bị từ chối
+    r_cb_on_s1_act = client.post(
+        "/activate_license_s1",
+        headers={"X-Plain-Json": "1"},
+        json={"key": "CBPR-AAAA1111BBBB2222", "machine_id": "LEGACY-MID-1"},
+    )
+    assert r_cb_on_s1_act.status_code == 200
+    assert r_cb_on_s1_act.get_json()["success"] is False
+
+    r_cb_on_s1_ver = client.post(
+        "/verify_license_s1",
+        headers={"X-Plain-Json": "1"},
+        json={"key": "CBPR-AAAA1111BBBB2222", "machine_id": "LEGACY-MID-1"},
+    )
+    assert r_cb_on_s1_ver.get_json()["valid"] is False
+
+    r_cb_on_s1_pro = client.post(
+        "/verify_pro_license_s1",
+        headers={"X-Plain-Json": "1"},
+        json={"key": "CBPR-AAAA1111BBBB2222", "machine_id": "LEGACY-MID-1"},
+    )
+    assert r_cb_on_s1_pro.get_json()["valid"] is False
+
+    # 6b. Key Studio One Pro gửi vào endpoint Cubase PR -> bị từ chối
+    r_s1_on_cb_act = client.post(
+        "/activate_license",
+        headers={"X-Plain-Json": "1"},
+        json={"key": s1_key, "machine_id": s1_mid},
+    )
+    assert r_s1_on_cb_act.status_code == 200
+    assert r_s1_on_cb_act.get_json()["success"] is False
+
+    r_s1_on_cb_ver = client.post(
+        "/verify_license",
+        headers={"X-Plain-Json": "1"},
+        json={"key": s1_key, "machine_id": s1_mid},
+    )
+    assert r_s1_on_cb_ver.get_json()["valid"] is False
+
+
+def test_studio_one_lps_sync_guard_admin_filters_and_excel(v2_app):
+    from openpyxl import load_workbook
+
+    db = v2_app.extensions["server_v2_db"]
+    client = v2_app.test_client()
+    headers = _admin_login(client)
+
+    # Tạo 1 key Cubase PR và 1 key Studio One Pro (đều có email verified sẵn sàng sync)
+    cb = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "software_type": "Cubase PR",
+            "customer_name": "Khách Cubase",
+            "email": "khach1@gmail.com",
+            "password": "Password123",
+            "email_verified": True,
+            "duration": "Vĩnh viễn",
+            "pro_duration": "1 năm",
+        },
+    ).get_json()["item"]
+    s1 = client.post(
+        "/admin/api/licenses",
+        headers=headers,
+        json={
+            "software_type": "Studio One Pro",
+            "customer_name": "Khách S1",
+            "email": "s1user@gmail.com",
+            "password": "Password123",
+            "email_verified": True,
+            "duration": "Vĩnh viễn",
+            "pro_duration": "1 năm",
+        },
+    ).get_json()["item"]
+
+    # 1. Bộ lọc software_type trên Admin API & /stats
+    st = client.get("/admin/api/stats", headers=headers).get_json()
+    assert st["software_counts"]["Cubase PR"] == 1
+    assert st["software_counts"]["Studio One Pro"] == 1
+
+    lst_s1 = client.get("/admin/api/licenses?software_type=Studio%20One%20Pro", headers=headers).get_json()
+    assert lst_s1["total"] == 1
+    assert lst_s1["items"][0]["license_key"] == s1["license_key"]
+
+    # 2. LPS Sync Safety Guard: chưa cấu hình lps_mapping_s1 -> S1 bị SKIP an toàn, KHÔNG cấp nhầm gói Cubase PR
+    fake_lps = FakeLpsAdminClient()
+    fake_lps.customers["s1user@gmail.com"] = {
+        "id": "user-uuid-s1",
+        "email": "s1user@gmail.com",
+        "emailVerifiedAt": "2026-12-18T00:00:00Z",
+    }
+    res_guard = sync_licenses(db, lps_client=fake_lps, dry_run=False)
+    assert res_guard["counts"]["synced"] == 1  # Chỉ Cubase PR được cấp
+    assert res_guard["counts"]["skipped"] == 1  # Studio One Pro bị bỏ qua an toàn
+    s1_res = next(x for x in res_guard["results"] if x["key"] == s1["license_key"])
+    assert s1_res["result"] == "SKIPPED"
+    assert "Studio One Pro" in s1_res["message"]
+
+    # 3. Cấu hình lps_mapping_s1 qua PUT /admin/api/settings -> đồng bộ S1 dùng đúng tier/listing S1
+    r_cfg = client.put(
+        "/admin/api/settings",
+        headers=headers,
+        json={
+            "lps_mapping_s1": {
+                "listing_id": "s1-listing-uuid",
+                "software_child_id": "s1-child-uuid",
+                "basic_tier_id": "s1-basic-tier-uuid",
+                "pro_tier_id": "s1-pro-tier-uuid",
+            }
+        },
+    )
+    assert r_cfg.status_code == 200
+    assert "lps_mapping_s1" in r_cfg.get_json()["updated"]
+    cfg_after = client.get("/admin/api/settings", headers=headers).get_json()
+    assert cfg_after["lps_mapping_s1"]["listing_id"] == "s1-listing-uuid"
+
+    res_s1_sync = sync_licenses(db, keys=[s1["license_key"]], lps_client=fake_lps, dry_run=False)
+    assert res_s1_sync["counts"]["synced"] == 1
+    assert fake_lps.granted[-1]["tier_id"] == "s1-pro-tier-uuid"
+
+    # 4. Xuất Excel lọc theo software_type=Studio One Pro & có cột "Phần mềm"
+    resp_m = client.get("/admin/api/reports/monthly-keys.xlsx?software_type=Studio%20One%20Pro", headers=headers)
+    assert resp_m.status_code == 200
+    wb_m = load_workbook(io.BytesIO(resp_m.data))
+    ws_k = wb_m["Chi_tiet_tung_key"]
+    headers_k = [ws_k.cell(row=4, column=c).value for c in range(1, ws_k.max_column + 1)]
+    assert "Phần mềm" in headers_k
+    assert ws_k.max_row == 5  # Đúng 1 dòng dữ liệu Studio One Pro
+    assert ws_k.cell(row=5, column=headers_k.index("Phần mềm") + 1).value == "Studio One Pro"
+
+    resp_e = client.get("/admin/api/reports/email-supplemented.xlsx?software_type=Studio%20One%20Pro", headers=headers)
+    assert resp_e.status_code == 200
+    ws_e = load_workbook(io.BytesIO(resp_e.data))["Tai_khoan_bo_sung_Email"]
+    headers_e = [ws_e.cell(row=4, column=c).value for c in range(1, ws_e.max_column + 1)]
+    assert "Phần mềm" in headers_e
+    assert ws_e.max_row == 5
+    assert ws_e.cell(row=5, column=headers_e.index("Phần mềm") + 1).value == "Studio One Pro"

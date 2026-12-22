@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LPS Cubase PR — Quản trị Bản quyền v2</title>
+  <title>LPS Bản quyền v2 — Cubase PR &amp; Studio One Pro</title>
   <link rel="stylesheet" href="/admin/static/admin.css" />
 </head>
 <body>
@@ -17,7 +17,7 @@
         <div class="brand-mark">LP</div>
         <div>
           <h1 class="login-title">Sever-Cubase v2</h1>
-          <p class="login-sub">Quản trị bản quyền Cubase PR &amp; Đồng bộ LPS Center</p>
+          <p class="login-sub">Quản trị bản quyền Cubase PR / Studio One Pro &amp; Đồng bộ LPS Center</p>
         </div>
       </div>
       <form id="login-form" class="form-stack">
@@ -42,7 +42,7 @@
         <div class="brand-mark">LP</div>
         <div>
           <div class="brand-name">Sever-Cubase v2</div>
-          <div class="brand-meta">Cubase PR · SQLite WAL</div>
+          <div class="brand-meta">Cubase PR · Studio One · SQLite</div>
         </div>
       </div>
 
@@ -139,6 +139,11 @@
                 <div class="small muted mt-1" id="monthly-summary-sub">Tổng hợp theo tháng · Xuất 1 file Excel duy nhất gồm 5 sheet (Tổng hợp / Giao dịch / Từng key / Theo khách / Gia_Hạn)</div>
               </div>
               <div class="btn-row">
+                <select id="monthly-software-select" class="select-sm" aria-label="Chọn phần mềm">
+                  <option value="ALL">Tất cả phần mềm</option>
+                  <option value="Cubase PR">Cubase PR (CBPR-)</option>
+                  <option value="Studio One Pro">Studio One Pro (SOPR-)</option>
+                </select>
                 <select id="monthly-year-select" class="select-sm" aria-label="Chọn năm">
                   <option value="ALL">Tất cả các năm</option>
                 </select>
@@ -190,7 +195,7 @@
           <div class="panel">
             <div class="panel-head">
               <h2>Nhập cơ sở dữ liệu từ bản sao lưu JSON</h2>
-              <span class="badge badge-teal">Chỉ nhận Cubase PR · Chống trùng · Không ghi đè</span>
+              <span class="badge badge-teal">Hỗ trợ Cubase PR &amp; Studio One Pro · Chống trùng · Không ghi đè</span>
             </div>
             <div class="panel-body">
               <div id="dropzone" class="dropzone" tabindex="0">
@@ -253,8 +258,15 @@
         <!-- TAB 3: LICENSES & CUSTOMERS -->
         <section id="tab-licenses" class="tab-panel hidden">
           <div class="toolbar">
-            <div class="search-box">
-              <input type="search" id="lic-search" placeholder="Tìm theo key CBPR-, tên khách, email, mã máy..." />
+            <div class="btn-row" style="flex:1;min-width:280px">
+              <div class="search-box" style="flex:1">
+                <input type="search" id="lic-search" placeholder="Tìm theo key CBPR- / SOPR-, tên khách, email, mã máy..." />
+              </div>
+              <select id="lic-software-filter" class="select-sm" aria-label="Lọc theo phần mềm">
+                <option value="ALL">Tất cả phần mềm</option>
+                <option value="Cubase PR">Cubase PR (CBPR-)</option>
+                <option value="Studio One Pro">Studio One Pro (SOPR-)</option>
+              </select>
             </div>
             <div class="btn-row">
               <div id="bulk-action-bar" class="bulk-bar hidden">
@@ -313,6 +325,14 @@
                     <option value="LEGACY_IMPORT">Import từ server cũ</option>
                     <option value="LEGACY_ISSUED">Key cấp dạng cũ</option>
                     <option value="ADMIN_CREATED">Admin tạo</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Phần mềm</span>
+                  <select id="cp-software">
+                    <option value="ALL">Tất cả phần mềm</option>
+                    <option value="Cubase PR">Cubase PR</option>
+                    <option value="Studio One Pro">Studio One Pro</option>
                   </select>
                 </label>
               </div>
@@ -460,7 +480,7 @@
 
           <div class="panel mt-4">
             <div class="panel-head">
-              <h2>Cấu hình ánh xạ Cubase PR &amp; Chính sách hệ thống</h2>
+              <h2>Cấu hình ánh xạ sản phẩm LPS &amp; Chính sách hệ thống</h2>
             </div>
             <div class="panel-body">
               <form id="settings-form" class="settings-grid">
@@ -517,6 +537,26 @@
                   <label class="field">
                     <span>Pro Tier ID</span>
                     <input type="text" id="set-pro-tier" class="mono" />
+                  </label>
+
+                  <hr class="divider" />
+                  <h3 class="subhead">Ánh xạ sản phẩm LPS (Studio One Pro)</h3>
+                  <div class="small muted mb-2">Bỏ trống để an toàn bỏ qua đồng bộ LPS cho key Studio One Pro (không cấp nhầm gói Cubase PR).</div>
+                  <label class="field">
+                    <span>Listing ID (Studio One Pro)</span>
+                    <input type="text" id="set-s1-listing-id" class="mono" placeholder="Để trống nếu chưa cấu hình trên LPS" />
+                  </label>
+                  <label class="field">
+                    <span>Software Child ID (tùy chọn)</span>
+                    <input type="text" id="set-s1-child-id" class="mono" />
+                  </label>
+                  <label class="field">
+                    <span>Basic Tier ID (Studio One Pro)</span>
+                    <input type="text" id="set-s1-basic-tier" class="mono" />
+                  </label>
+                  <label class="field">
+                    <span>Pro Tier ID (Studio One Pro)</span>
+                    <input type="text" id="set-s1-pro-tier" class="mono" />
                   </label>
                 </div>
 
@@ -591,6 +631,14 @@
                     </label>
                   </div>
                   <div class="two-col-tight">
+                    <label class="field">
+                      <span>Phần mềm</span>
+                      <select id="bulk-software">
+                        <option value="ALL">Tất cả phần mềm</option>
+                        <option value="Cubase PR">Cubase PR (CBPR-)</option>
+                        <option value="Studio One Pro">Studio One Pro (SOPR-)</option>
+                      </select>
+                    </label>
                     <label class="field">
                       <span>Nguồn key</span>
                       <select id="bulk-source">
@@ -697,6 +745,7 @@
                   <option value="ADMIN_CHECK_LPS_ACCOUNT">ADMIN_CHECK_LPS_ACCOUNT</option>
                   <option value="IMPORT_JSON">IMPORT_JSON</option>
                   <option value="ACTIVATE_LICENSE">ACTIVATE_LICENSE</option>
+                  <option value="ACTIVATE_LICENSE_S1">ACTIVATE_LICENSE_S1</option>
                   <option value="BIND_EMAIL">BIND_EMAIL</option>
                   <option value="DIRECT_REGISTER">DIRECT_REGISTER</option>
                   <option value="LPS_SYNC_SUCCESS">LPS_SYNC_SUCCESS</option>
@@ -748,7 +797,7 @@
   <div id="modal-create-key" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-head">
-        <h2>Cấp Key Cubase PR mới</h2>
+        <h2>Cấp Key bản quyền mới</h2>
         <button class="btn btn-ghost btn-sm" data-close-modal="modal-create-key">✕</button>
       </div>
       <form id="create-key-form" class="form-stack modal-body">
@@ -756,6 +805,13 @@
           <button type="button" class="seg-btn active" data-mode="legacy_key_only">Key dạng cũ (Không Email)</button>
           <button type="button" class="seg-btn" data-mode="standard">Key kèm Email &amp; MK</button>
         </div>
+        <label class="field">
+          <span>Phần mềm</span>
+          <select id="ck-software">
+            <option value="Cubase PR">Cubase PR (Prefix CBPR-)</option>
+            <option value="Studio One Pro">Studio One Pro (Prefix SOPR-)</option>
+          </select>
+        </label>
         <label class="field">
           <span>Tên khách hàng</span>
           <input type="text" id="ck-name" placeholder="Nguyễn Văn A" />

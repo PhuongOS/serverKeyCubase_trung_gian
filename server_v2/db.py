@@ -10,7 +10,12 @@ from typing import Any, Iterator
 
 from werkzeug.security import generate_password_hash
 
-from .config import DEFAULT_LPS_CUBASE_MAPPING, DEFAULT_LPS_REGISTRATION_POLICY, ServerConfig
+from .config import (
+    DEFAULT_LPS_CUBASE_MAPPING,
+    DEFAULT_LPS_REGISTRATION_POLICY,
+    DEFAULT_LPS_STUDIO_ONE_MAPPING,
+    ServerConfig,
+)
 from .license_logic import fmt_vn, now_vn
 
 SCHEMA_SQL = """
@@ -154,6 +159,7 @@ CREATE INDEX IF NOT EXISTS idx_tx_created ON license_transactions(created_at DES
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "lps_mapping": DEFAULT_LPS_CUBASE_MAPPING,
+    "lps_mapping_s1": DEFAULT_LPS_STUDIO_ONE_MAPPING,
     "lps_registration_policy": DEFAULT_LPS_REGISTRATION_POLICY,
     "direct_register_policy": {
         "default_base_duration": "Vĩnh viễn",
@@ -215,6 +221,7 @@ class Database:
             if "require_lps_registration" not in existing_cols:
                 conn.execute("ALTER TABLE licenses ADD COLUMN require_lps_registration INTEGER NOT NULL DEFAULT 0")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_licenses_req_reg ON licenses(require_lps_registration)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_licenses_software_type ON licenses(software_type)")
             for k, val in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?)",

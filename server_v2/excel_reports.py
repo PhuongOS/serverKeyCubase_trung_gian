@@ -78,6 +78,13 @@ def _match_source_filter(source_type: str, source_filter: str) -> bool:
     return source_type == sf
 
 
+def _match_software_filter(software_type: str | None, software_filter: str) -> bool:
+    swf = (software_filter or "ALL").strip()
+    if not swf or swf.upper() == "ALL":
+        return True
+    return str(software_type or "").strip().lower() == swf.lower()
+
+
 def _extract_ym(created_at: str | None) -> str:
     s = str(created_at or "").strip()
     if len(s) >= 7 and s[4] == "-" and s[:4].isdigit() and s[5:7].isdigit():
@@ -128,12 +135,15 @@ def aggregate_monthly_stats(
     year: str | None = None,
     source_filter: str = "ALL",
     event_type: str = "ALL",
+    software_filter: str = "ALL",
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Tổng hợp số lượng key tạo mới & lượt gia hạn Pro theo từng tháng `YYYY-MM`."""
     now = now or now_vn()
     year_clean = str(year or "ALL").strip()
     ev_clean = (event_type or "ALL").strip().upper()
+    sw_clean = (software_filter or "ALL").strip()
+    sw_by_key = {str(r.get("license_key") or ""): str(r.get("software_type") or "Cubase PR") for r in rows}
     years_set: set[str] = set()
     buckets: dict[str, dict[str, Any]] = defaultdict(
         lambda: {
@@ -162,6 +172,8 @@ def aggregate_monthly_stats(
         if len(ym) == 7 and ym[:4].isdigit():
             years_set.add(ym[:4])
 
+        if not _match_software_filter(r.get("software_type"), sw_clean):
+            continue
         if not _match_source_filter(src, source_filter):
             continue
         if year_clean and year_clean.upper() != "ALL" and not ym.startswith(f"{year_clean}-"):
@@ -194,9 +206,13 @@ def aggregate_monthly_stats(
     for tx in tx_list:
         ev = str(tx.get("event_type") or "").strip().upper()
         src = str(tx.get("source_type") or "LEGACY_IMPORT")
+        tx_key = str(tx.get("license_key") or "")
+        tx_sw = sw_by_key.get(tx_key) or ("Studio One Pro" if tx_key.startswith("SOPR-") else "Cubase PR")
         ym = str(tx.get("event_month") or "").strip() or _extract_ym(tx.get("created_at"))
         if len(ym) == 7 and ym[:4].isdigit():
             years_set.add(ym[:4])
+        if not _match_software_filter(tx_sw, sw_clean):
+            continue
         if not _match_source_filter(src, source_filter):
             continue
         if year_clean and year_clean.upper() != "ALL" and not ym.startswith(f"{year_clean}-"):
@@ -254,6 +270,7 @@ def aggregate_monthly_stats(
         "year": year_clean or "ALL",
         "source": (source_filter or "ALL").upper(),
         "event_type": ev_clean,
+        "software_type": sw_clean or "ALL",
         "months": months_sorted,
         "totals": grand,
         "server_time": fmt_vn(now),
@@ -302,6 +319,7 @@ def build_monthly_keys_workbook(
     month: str | None = None,
     source_filter: str = "ALL",
     event_type: str = "ALL",
+    software_filter: str = "ALL",
     now: datetime | None = None,
 ) -> bytes:
     """Xuất 1 file Excel (.xlsx) duy nhất gồm 5 sheet:
@@ -316,6 +334,7 @@ def build_monthly_keys_workbook(
     month_clean = str(month or "").strip()
     year_clean = str(year or "ALL").strip()
     ev_clean = (event_type or "ALL").strip().upper()
+    sw_clean = (software_filter or "ALL").strip()
 
     all_tx = transactions if transactions is not None else _synthesize_transactions_from_rows(rows)
     lic_by_key: dict[str, dict[str, Any]] = {str(r.get("license_key") or ""): r for r in rows}
@@ -347,10 +366,15 @@ def build_monthly_keys_workbook(
             if ts > st["last_renew_at"]:
                 st["last_renew_at"] = ts
 
-    # Lọc giao dịch theo tháng / năm / nguồn / loại giao dịch
+    # Lọc giao dịch theo tháng / năm / nguồn / phần mềm / loại giao dịch
     filtered_tx: list[dict[str, Any]] = []
     for tx in all_tx:
         src = str(tx.get("source_type") or "LEGACY_IMPORT")
+        tx_key = str(tx.get("license_key") or "")
+        lic_ref = lic_by_key.get(tx_key)
+        tx_sw = (lic_ref.get("software_type") if lic_ref else None) or ("Studio One Pro" if tx_key.startswith("SOPR-") else "Cubase PR")
+        if not _match_software_filter(tx_sw, sw_clean):
+            continue
         if not _match_source_filter(src, source_filter):
             continue
         ym = str(tx.get("event_month") or "").strip() or _extract_ym(tx.get("created_at"))
@@ -375,6 +399,8 @@ def build_monthly_keys_workbook(
     filtered_rows: list[dict[str, Any]] = []
     for r in rows:
         src = str(r.get("source_type") or "LEGACY_IMPORT")
+        if not _match_software_filter(r.get("software_type"), sw_clean):
+            continue
         if not _match_source_filter(src, source_filter):
             continue
         ym = _extract_ym(r.get("created_at"))
@@ -399,6 +425,8 @@ def build_monthly_keys_workbook(
     rows_for_agg = []
     for r in rows:
         src = str(r.get("source_type") or "LEGACY_IMPORT")
+        if not _match_software_filter(r.get("software_type"), sw_clean):
+            continue
         if not _match_source_filter(src, source_filter):
             continue
         ym = _extract_ym(r.get("created_at"))
@@ -533,6 +561,7 @@ def build_monthly_keys_workbook(
         "Tên khách hàng",
         "Email",
         "Nguồn key",
+        "Phần mềm",
         "Gói / Thời hạn",
         "Số ngày cộng",
         "Hạn Pro trước",
@@ -552,6 +581,7 @@ def build_monthly_keys_workbook(
         src = str(tx.get("source_type") or "LEGACY_IMPORT")
         k = str(tx.get("license_key") or "")
         lic = lic_by_key.get(k)
+        sw_lbl = (lic.get("software_type") if lic else None) or ("Studio One Pro" if k.startswith("SOPR-") else "Cubase PR")
         if lic is not None:
             ent = evaluate_entitlement(lic, now=now)
             pro_rem_val, _ = _format_pro_remaining_cell(ent)
@@ -570,6 +600,7 @@ def build_monthly_keys_workbook(
                 tx.get("customer_name") or (lic.get("customer_name") if lic else "") or "",
                 tx.get("email") or (lic.get("email") if lic else "") or "",
                 SOURCE_LABELS.get(src, src),
+                sw_lbl,
                 tx.get("package_label") or "",
                 int(tx.get("days_added") or 0),
                 tx.get("old_pro_expires_at") or "",
@@ -585,9 +616,9 @@ def build_monthly_keys_workbook(
             cell = ws2.cell(row=r_idx, column=c_idx)
             cell.font = _FONT_BODY
             cell.border = _CELL_BORDER
-            if c_idx in (1, 3, 4, 10, 13):
+            if c_idx in (1, 3, 4, 9, 11, 14):
                 cell.alignment = Alignment(horizontal="center", vertical="center")
-            elif c_idx == 14:
+            elif c_idx == 15:
                 cell.alignment = Alignment(horizontal="right", vertical="center")
                 cell.number_format = "#,##0"
 
@@ -599,7 +630,7 @@ def build_monthly_keys_workbook(
         elif ev == "PRO_UPGRADE":
             ev_cell.fill = _UPGRADE_FILL
 
-        rem_cell = ws2.cell(row=r_idx, column=13)
+        rem_cell = ws2.cell(row=r_idx, column=14)
         if pro_status == "EXPIRED":
             rem_cell.fill = _DANGER_FILL
         elif pro_status == "ACTIVE" and isinstance(pro_rem_val, int) and pro_rem_val <= 30:
@@ -627,6 +658,7 @@ def build_monthly_keys_workbook(
         "Tháng tạo",
         "Ngày giờ tạo",
         "Nguồn",
+        "Phần mềm",
         "Tên khách hàng",
         "Email",
         "Bản nền",
@@ -662,6 +694,7 @@ def build_monthly_keys_workbook(
                 _extract_ym(r.get("created_at")),
                 r.get("created_at") or "",
                 SOURCE_LABELS.get(src, src),
+                r.get("software_type") or "Cubase PR",
                 r.get("customer_name") or "",
                 r.get("email") or "",
                 "Vĩnh viễn" if ent["base_perpetual"] else (r.get("duration") or ""),
@@ -680,13 +713,13 @@ def build_monthly_keys_workbook(
             cell = ws3.cell(row=r_idx, column=c_idx)
             cell.font = _FONT_BODY
             cell.border = _CELL_BORDER
-            if c_idx in (1, 3, 4, 6, 16):
+            if c_idx in (1, 3, 4, 6, 9, 17):
                 cell.alignment = Alignment(horizontal="center", vertical="center")
 
         cls_cell = ws3.cell(row=r_idx, column=3)
         cls_cell.fill = _WARN_FILL if rc > 0 else _NEW_FILL
 
-        pro_cell = ws3.cell(row=r_idx, column=16)
+        pro_cell = ws3.cell(row=r_idx, column=17)
         if ent["pro_status"] == "EXPIRED":
             pro_cell.fill = _DANGER_FILL
         elif ent["pro_status"] == "ACTIVE" and isinstance(pro_rem_val, int) and pro_rem_val <= 30:
@@ -868,6 +901,7 @@ def build_monthly_keys_workbook(
         "Tên khách hàng",
         "Email",
         "Mã Key",
+        "Phần mềm",
         "Loại gia hạn",
         "Ngày mua đầu tiên",
         "Ngày gia hạn",
@@ -889,6 +923,7 @@ def build_monthly_keys_workbook(
         ev_label = EVENT_TYPE_LABELS.get(ev, ev)
         k = str(tx.get("license_key") or "")
         lic = lic_by_key.get(k)
+        sw_lbl = (lic.get("software_type") if lic else None) or ("Studio One Pro" if k.startswith("SOPR-") else "Cubase PR")
         first_buy_at = first_purchase_by_key.get(k) or (lic.get("created_at") if lic else "") or ""
         renew_at = str(tx.get("created_at") or "")
         days_added = int(tx.get("days_added") or 0)
@@ -906,6 +941,7 @@ def build_monthly_keys_workbook(
                 tx.get("customer_name") or (lic.get("customer_name") if lic else "") or "",
                 tx.get("email") or (lic.get("email") if lic else "") or "",
                 k,
+                sw_lbl,
                 ev_label,
                 first_buy_at,
                 renew_at,
@@ -924,16 +960,16 @@ def build_monthly_keys_workbook(
             cell = ws5.cell(row=r_idx, column=c_idx)
             cell.font = _FONT_BODY
             cell.border = _CELL_BORDER
-            if c_idx in (1, 5, 6, 7, 8, 12):
+            if c_idx in (1, 5, 6, 7, 8, 9, 13):
                 cell.alignment = Alignment(horizontal="center", vertical="center")
-            elif c_idx == 13:
+            elif c_idx == 14:
                 cell.alignment = Alignment(horizontal="right", vertical="center")
                 cell.number_format = "#,##0"
 
-        ev_cell = ws5.cell(row=r_idx, column=5)
+        ev_cell = ws5.cell(row=r_idx, column=6)
         ev_cell.fill = _WARN_FILL if ev == "PRO_RENEWAL" else _UPGRADE_FILL
 
-        rem_cell = ws5.cell(row=r_idx, column=12)
+        rem_cell = ws5.cell(row=r_idx, column=13)
         if pro_status == "EXPIRED":
             rem_cell.fill = _DANGER_FILL
         elif pro_status == "ACTIVE" and isinstance(pro_rem_val, int) and pro_rem_val <= 30:
@@ -948,6 +984,7 @@ def build_monthly_keys_workbook(
                 "TỔNG CỘNG",
                 "",
                 f"{len(unique_renew_keys)} key",
+                "",
                 f"{len(renewal_txs)} lượt",
                 "",
                 "",
@@ -967,9 +1004,9 @@ def build_monthly_keys_workbook(
             cell.font = _FONT_BOLD
             cell.fill = _TOTAL_FILL
             cell.border = _CELL_BORDER
-            if c_idx in (4, 5, 8):
+            if c_idx in (4, 6, 9):
                 cell.alignment = Alignment(horizontal="center", vertical="center")
-            elif c_idx == 13:
+            elif c_idx == 14:
                 cell.alignment = Alignment(horizontal="right", vertical="center")
                 cell.number_format = "#,##0"
         filter_end5 = tot5 - 1
@@ -990,6 +1027,7 @@ def build_email_supplemented_workbook(
     *,
     verified_only: bool = False,
     sync_status_filter: str = "ALL",
+    software_filter: str = "ALL",
     include_passwords: bool = False,
     now: datetime | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
@@ -1000,6 +1038,7 @@ def build_email_supplemented_workbook(
     now = now or now_vn()
     now_s = fmt_vn(now)
     sync_flt = (sync_status_filter or "ALL").strip().upper()
+    sw_flt = (software_filter or "ALL").strip()
 
     selected: list[tuple[dict[str, Any], dict[str, Any]]] = []
     pro_counts = {"ACTIVE": 0, "PERPETUAL": 0, "EXPIRED": 0, "NONE": 0}
@@ -1007,6 +1046,8 @@ def build_email_supplemented_workbook(
     verified_count = 0
 
     for r in rows:
+        if not _match_software_filter(r.get("software_type"), sw_flt):
+            continue
         email = (r.get("email") or "").strip()
         if not email:
             continue
@@ -1100,6 +1141,7 @@ def build_email_supplemented_workbook(
         [
             "Thời điểm bổ sung Email",
             "Nguồn key",
+            "Phần mềm",
             "Bản nền",
             "Hạn bản nền",
             "Trạng thái Pro (tại ngày xuất)",
@@ -1139,6 +1181,7 @@ def build_email_supplemented_workbook(
             [
                 r.get("profile_updated_at") or r.get("updated_at") or "",
                 SOURCE_LABELS.get(src, src),
+                r.get("software_type") or "Cubase PR",
                 "Vĩnh viễn" if ent["base_perpetual"] else (r.get("duration") or ""),
                 "Vĩnh viễn" if ent["base_perpetual"] else (r.get("expires_at") or ""),
                 pro_status_lbl,

@@ -222,6 +222,7 @@ input:focus, select:focus, textarea:focus {
 .badge-teal { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
 .badge-blue { background: var(--blue-soft); color: var(--blue); border-color: #bae6fd; }
 .badge-amber { background: var(--amber-soft); color: var(--amber); border-color: #fde68a; }
+.badge-purple { background: #f5f3ff; color: #6d28d9; border-color: #ddd6fe; }
 .badge-danger { background: var(--danger-soft); color: var(--danger); border-color: #fecdd3; }
 
 /* Toolbar & Filter chips */
@@ -429,7 +430,7 @@ input:focus, select:focus, textarea:focus {
 
 .cp-controls-grid {
   display: grid;
-  grid-template-columns: 1.4fr 1fr 0.9fr;
+  grid-template-columns: 1.3fr 1fr 0.85fr 0.85fr;
   gap: 12px;
   align-items: end;
 }

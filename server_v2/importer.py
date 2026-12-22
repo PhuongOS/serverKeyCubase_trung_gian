@@ -7,7 +7,12 @@ from collections import Counter
 from datetime import datetime
 from typing import Any
 
-from .config import TARGET_SOFTWARE_TYPE
+from .config import (
+    STUDIO_ONE_KEY_PREFIX,
+    STUDIO_ONE_SOFTWARE_TYPE,
+    SUPPORTED_PRODUCTS,
+    TARGET_SOFTWARE_TYPE,
+)
 from .db import Database
 from .license_logic import (
     evaluate_entitlement,
@@ -83,7 +88,12 @@ def _record_to_db_fields(rec: dict[str, Any], now: datetime) -> tuple[dict[str, 
     """Chuyển 1 bản ghi JSON nguồn sang bản ghi chuẩn hóa của bảng `licenses`."""
     warnings: list[str] = []
     key = normalize_key(rec.get("license_key") or rec.get("key"))
-    software_type = str(rec.get("software_type") or TARGET_SOFTWARE_TYPE).strip()
+    branch = rec.get("_branch", "")
+    raw_sw = str(rec.get("software_type") or "").strip()
+    if branch == "active_s1" or key.startswith(STUDIO_ONE_KEY_PREFIX):
+        software_type = STUDIO_ONE_SOFTWARE_TYPE
+    else:
+        software_type = raw_sw or TARGET_SOFTWARE_TYPE
 
     hw_info = rec.get("hardware_info")
     if isinstance(hw_info, (dict, list)):
@@ -206,6 +216,7 @@ def analyze_import(
     duplicates_in_db: list[str] = []
     duplicates_in_file: list[str] = []
     other_products: Counter[str] = Counter()
+    product_breakdown: Counter[str] = Counter()
     warnings_list: list[dict[str, Any]] = []
     pro_summary: Counter[str] = Counter()
 
@@ -214,10 +225,15 @@ def analyze_import(
         if not key:
             continue
 
-        # Chỉ nhận Cubase PR (theo quyết định đã chốt: bỏ S1, Reaper, Cubase MacOS)
+        # Nhận Cubase PR (active / CBPR-) và Studio One Pro (active_s1 / SOPR-); bỏ Reaper, Cubase MacOS
         branch = rec.get("_branch", "")
         sw = str(rec.get("software_type") or "").strip()
-        if branch in ("active_s1", "active_reaper") or sw != TARGET_SOFTWARE_TYPE:
+        if branch == "active_s1" or key.startswith(STUDIO_ONE_KEY_PREFIX):
+            effective_sw = STUDIO_ONE_SOFTWARE_TYPE
+        else:
+            effective_sw = sw
+
+        if branch == "active_reaper" or effective_sw not in SUPPORTED_PRODUCTS:
             other_products[sw or branch or "UNKNOWN"] += 1
             continue
 
@@ -227,6 +243,7 @@ def analyze_import(
         seen_in_file.add(key)
 
         db_row, warns = _record_to_db_fields(rec, now)
+        product_breakdown[db_row["software_type"]] += 1
         if warns:
             warnings_list.append({"key": key, "customer_name": db_row["customer_name"], "warnings": warns})
 
@@ -254,7 +271,9 @@ def analyze_import(
         "mode": mode,
         "total_scanned": len(records),
         "branch_counts": branch_counts,
-        "target_software": TARGET_SOFTWARE_TYPE,
+        "target_software": ", ".join(SUPPORTED_PRODUCTS.keys()),
+        "supported_products": list(SUPPORTED_PRODUCTS.keys()),
+        "product_breakdown": dict(product_breakdown),
         "new_count": len(to_insert),
         "duplicate_in_db_count": len(duplicates_in_db),
         "duplicate_in_file_count": len(duplicates_in_file),
@@ -267,6 +286,7 @@ def analyze_import(
         "sample_new_keys": [
             {
                 "license_key": r["license_key"],
+                "software_type": r["software_type"],
                 "customer_name": r["customer_name"],
                 "duration": r["duration"],
                 "is_pro": bool(r["is_pro"]),
@@ -327,6 +347,7 @@ def execute_import(
             "inserted_count": inserted,
             "updated_count": updated,
             "duplicate_skipped": plan["duplicate_in_db_count"] + plan["duplicate_in_file_count"],
+            "product_breakdown": plan["product_breakdown"],
             "other_product_skipped": plan["other_product_skipped"],
             "other_product_breakdown": plan["other_product_breakdown"],
             "warning_count": plan["warning_count"],
@@ -352,6 +373,7 @@ def execute_import(
                 plan["warning_count"],
                 json.dumps(
                     {
+                        "product_breakdown": plan["product_breakdown"],
                         "other_product_breakdown": plan["other_product_breakdown"],
                         "pro_summary": plan["pro_summary"],
                         "warnings_sample": plan["warnings_sample"][:20],

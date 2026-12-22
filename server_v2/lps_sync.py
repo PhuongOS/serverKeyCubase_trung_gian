@@ -9,7 +9,14 @@ from typing import Any
 
 import requests
 
-from .config import DEFAULT_LPS_ADMIN_URL, DEFAULT_LPS_CUBASE_MAPPING, ServerConfig
+from .config import (
+    DEFAULT_LPS_ADMIN_URL,
+    DEFAULT_LPS_CUBASE_MAPPING,
+    DEFAULT_LPS_STUDIO_ONE_MAPPING,
+    STUDIO_ONE_SOFTWARE_TYPE,
+    ServerConfig,
+    TARGET_SOFTWARE_TYPE,
+)
 from .db import Database, row_to_dict
 from .license_logic import evaluate_entitlement, fmt_vn, now_vn, parse_vn_datetime
 
@@ -219,6 +226,18 @@ def _expires_iso(ent: dict[str, Any]) -> str | None:
     return ent["base_expires_dt"].isoformat()
 
 
+def _resolve_lps_mapping_for_software(db: Database, software_type: str | None) -> tuple[dict[str, Any], str]:
+    """Lấy đúng cấu hình ánh xạ LPS Center theo từng sản phẩm (tuyệt đối không cấp nhầm chéo sản phẩm)."""
+    sw = str(software_type or TARGET_SOFTWARE_TYPE).strip()
+    if sw == STUDIO_ONE_SOFTWARE_TYPE:
+        m = db.get_setting("lps_mapping_s1", DEFAULT_LPS_STUDIO_ONE_MAPPING) or DEFAULT_LPS_STUDIO_ONE_MAPPING
+        return m, STUDIO_ONE_SOFTWARE_TYPE
+    if sw == TARGET_SOFTWARE_TYPE:
+        m = db.get_setting("lps_mapping", DEFAULT_LPS_CUBASE_MAPPING) or DEFAULT_LPS_CUBASE_MAPPING
+        return m, TARGET_SOFTWARE_TYPE
+    return {}, sw
+
+
 def sync_licenses(
     db: Database,
     *,
@@ -232,7 +251,6 @@ def sync_licenses(
     """Đồng bộ 1 hoặc nhiều key sang LPS Center (mặc định dry_run=True an toàn)."""
     now = now or now_vn()
     now_s = fmt_vn(now)
-    mapping = db.get_setting("lps_mapping", DEFAULT_LPS_CUBASE_MAPPING) or DEFAULT_LPS_CUBASE_MAPPING
 
     with db.readonly() as conn:
         if keys:
@@ -259,18 +277,19 @@ def sync_licenses(
     if not dry_run:
         if lps_client is None or not lps_client.authenticated:
             raise RuntimeError("Chưa đăng nhập phiên Admin LPS Center")
-        if not mapping.get("listing_id") or not mapping.get("basic_tier_id") or not mapping.get("pro_tier_id"):
-            raise RuntimeError("Thiếu cấu hình listing_id / basic_tier_id / pro_tier_id cho Cubase PR")
 
     results: list[dict[str, Any]] = []
     counts = {"total": len(rows), "synced": 0, "will_sync": 0, "skipped": 0, "errors": 0}
 
     for row in rows:
         key = row["license_key"]
+        sw = str(row.get("software_type") or TARGET_SOFTWARE_TYPE).strip()
+        mapping, _ = _resolve_lps_mapping_for_software(db, sw)
         email = (row.get("email") or "").strip().lower()
         status = row.get("lps_sync_status") or "PENDING_EMAIL"
         item: dict[str, Any] = {
             "key": key,
+            "software_type": sw,
             "customer_name": row.get("customer_name") or "",
             "email": email,
             "has_lps_password": bool(row.get("password_plaintext")),
@@ -297,6 +316,15 @@ def sync_licenses(
 
         if not email:
             item.update(result="SKIPPED", message="Chưa có email khách hàng")
+            counts["skipped"] += 1
+            results.append(item)
+            continue
+
+        if not mapping.get("listing_id") or not mapping.get("basic_tier_id") or not mapping.get("pro_tier_id"):
+            item.update(
+                result="SKIPPED",
+                message=f"Chưa cấu hình ánh xạ sản phẩm LPS (listing_id / tier_id) cho {sw}",
+            )
             counts["skipped"] += 1
             results.append(item)
             continue
@@ -449,7 +477,6 @@ def downgrade_expired_pro(
     """Hạ cấp các key Pro đã hết hạn trên LPS về Gói Cơ bản (cấp BASIC trước, thu hồi PRO sau)."""
     now = now or now_vn()
     now_s = fmt_vn(now)
-    mapping = db.get_setting("lps_mapping", DEFAULT_LPS_CUBASE_MAPPING) or DEFAULT_LPS_CUBASE_MAPPING
 
     with db.readonly() as conn:
         candidates = [
@@ -480,10 +507,13 @@ def downgrade_expired_pro(
 
     for row in due:
         key = row["license_key"]
+        sw = str(row.get("software_type") or TARGET_SOFTWARE_TYPE).strip()
+        mapping, _ = _resolve_lps_mapping_for_software(db, sw)
         ent = evaluate_entitlement(row, now=now)
         base_exp_iso = _expires_iso(ent)
         item = {
             "key": key,
+            "software_type": sw,
             "email": row.get("email") or "",
             "pro_downgrade_at": row.get("pro_downgrade_at"),
             "old_license_id": row.get("lps_license_id") or "",
@@ -494,6 +524,12 @@ def downgrade_expired_pro(
 
         if row.get("lps_sync_status") == "DOWNGRADING":
             item.update(result="SKIPPED", message="Lần trước dừng giữa chừng (DOWNGRADING) — kiểm tay trên LPS Admin")
+            counts["skipped"] += 1
+            results.append(item)
+            continue
+
+        if not mapping.get("listing_id") or not mapping.get("basic_tier_id"):
+            item.update(result="SKIPPED", message=f"Chưa cấu hình ánh xạ LPS (listing_id / basic_tier_id) cho {sw}")
             counts["skipped"] += 1
             results.append(item)
             continue
